@@ -1,0 +1,22 @@
+target_url: https://inv-veri.chinatax.gov.cn/fpcygzfw/national-invoice-check
+browser:
+  headless: false
+  window_mode: normal
+  prefer_platform_import: true
+  timeout_ms: 20000
+  slow_mo_ms: 80
+  delay_min_sec: 3.0
+  delay_max_sec: 6.0
+captcha:
+  mode: local_ocr
+  max_auto_retries: 3
+  vision_api:
+    preset: deepseek_flash
+    provider: openai_compatible
+    base_url: https://api.deepseek.com
+    model: deepseek-flash
+    api_key: ''
+    custom_api_key: ''
+    timeout_sec: 45
+paths:
+  last_input_dir: ''

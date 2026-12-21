@@ -1,0 +1,91 @@
+# 国税局全国增值税发票查验平台 DOM 选择器外置配置（已按实机 TDesign 前端结构校准）
+# 目标地址: https://inv-veri.chinatax.gov.cn/fpcygzfw/national-invoice-check
+
+import_button:
+  - "button.t-button--theme-success:has-text('导入')"
+  - "button:has-text('导入')"
+  - ".t-upload button"
+  - "span:has-text('导入')"
+
+import_file_input:
+  - ".t-dialog:has-text('导入查验') input[type='file']"
+  - ".t-dialog input[type='file']"
+  - "input[type='file'][accept*='pdf']"
+  - "input[type='file'][accept*='ofd']"
+  - "input[type='file']"
+
+invoice_code_input:
+  - ".t-form-item__fpdm input"
+  - "input#fpdm"
+  - "input[placeholder*='发票代码']"
+
+invoice_number_input:
+  - ".t-form-item__fphm input"
+  - "input#fphm"
+  - "input[placeholder*='发票号码']"
+
+issue_date_input:
+  - ".t-form-item__kprq input"
+  - "input#kprq"
+  - "input[placeholder*='开票日期']"
+
+amount_or_checkcode_input:
+  - ".t-form-item__kpje input"
+  - "input#kjje"
+  - "input[placeholder*='校验码']"
+  - "input[placeholder*='金额']"
+  - "input[placeholder*='价税合计']"
+
+captcha_image:
+  - "form > div:nth-child(6) a > img"
+  - "img#yzm_img"
+  - "img[alt*='验证码']"
+  - "img[src*='yzm']"
+
+captcha_prompt_text:
+  - "#yzminfo"
+  - ".yzm-tip"
+  - ".t-form-item__yzm .t-input__tips"
+  - "text=/请输入.*文字/"
+
+captcha_refresh:
+  - "form > div:nth-child(6) a > img"
+  - "img#yzm_img"
+  - "a:has-text('换一张')"
+  - "button:has-text('刷新')"
+
+captcha_input:
+  - ".t-form-item__yzm input"
+  - "input#yzm"
+  - "input[placeholder*='验证码']"
+
+submit_button:
+  - ".filters-btns button.t-button--theme-primary"
+  - "button.t-button--theme-primary:has-text('查验')"
+  - "button:has-text('查验')"
+  - "button:has-text('查 验')"
+
+reset_button:
+  - ".filters-btns button:nth-child(2)"
+  - "button:has-text('重置')"
+  - "button:has-text('重 置')"
+
+result_container:
+  - ".t-dialog__body:has-text('查验')"
+  - ".t-dialog__body:has-text('发票')"
+  - ".t-dialog__body"
+  - ".t-drawer__body"
+  - "#result_dialog"
+  - ".invoice-result"
+  - "table:has-text('发票查验明细')"
+
+result_close_button:
+  - ".t-dialog__wrap .t-dialog__footer button"
+  - ".t-dialog__close"
+  - "button:has-text('关闭')"
+
+error_toast:
+  - ".t-message__list .t-message"
+  - ".t-message"
+  - ".el-message__content"
+  - ".error-tip"

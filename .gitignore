@@ -1,0 +1,39 @@
+# Python / IDE / OS
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Build & Release Artifacts
+build/
+dist/
+*.exe
+*.zip
+*.pyd
+*.so
+*.dll
+*.spec.bak
+
+# Private OCR Models, Scripts, Training Data & Secrets
+models/
+toolkit_scripts/
+secrets/
+captcha_samples/
+*.onnx
+*.dat
+*.pt
+*.pth
+*.safetensors
+*.ckpt
+
+# Local runtime state / outputs
+state.json
+*.xlsx
+*.log
