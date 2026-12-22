@@ -11,7 +11,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from PIL import Image
+from PIL import Image, ImageChops
 from PySide6.QtCore import QThread, Signal
 
 from core.archive_manager import (
@@ -352,66 +352,128 @@ def _find_result_card_locator(page, fallback_loc=None):
     return fallback_loc
 
 
+def _crop_non_white_region(img: Image.Image) -> Image.Image:
+    """将整页纯白画布自动裁切到非白内容外接框，防止异常降级时带出超大空白边。"""
+    rgb = img.convert("RGB")
+    bg = Image.new("RGB", rgb.size, (255, 255, 255))
+    diff = ImageChops.difference(rgb, bg)
+    # 轻微容差，避免抗锯齿极浅噪点导致裁不紧
+    bbox = diff.point(lambda p: 255 if p > 6 else 0).getbbox()
+    if not bbox:
+        return rgb
+    return rgb.crop(bbox)
+
+
 def _save_page_as_pdf(page, result_loc, pdf_path: Path) -> None:
     """
-    方案 A：仅保留中间白色「发票详情」查验卡片生成干净的 PDF（去除上下灰色半透明遮罩、网站顶栏及右下角提示框）：
+    方案 A：仅保留中间白色「发票详情」查验卡片生成干净的单页完整自适应高度 PDF
+    （去除上下灰色半透明遮罩、网站顶栏及右下角提示框，且绝不受 900px 视口/fixed 弹窗高度截断）：
     1. 精准定位「发票详情」白色卡片并等待缩放/淡入动画彻底稳定；
-    2. 截图前临时展开卡片内部滚动区（防止长明细被截断），并临时隐藏「打印」「关闭」「×」按钮；
-    3. 仅对白色卡片元素高清截图，四边加 24px 纯白留白封装为 PDF；
-    4. finally 中立即恢复所有临时样式，保证后续点击关闭按钮不受影响。
+    2. 截图前隐藏卡片外所有非相关兄弟分支（顶栏、灰底遮罩、表单、右下角提示浮窗），
+       并将卡片全部祖先容器临时从 position:fixed / 限高滚动中释放回普通文档流，
+       同时保留原卡片宽度、展开内部滚动区并隐藏「打印」「关闭」「×」按钮；
+    3. 计算卡片本体与所有可见子元素的完整外接框（完整覆盖备注、开票人与红色特别提示），
+       使用 page.screenshot(full_page=True, clip=...) 一次性完整截取，四周加 24px 纯白留白封装为 PDF；
+    4. finally 中逆序无损恢复所有临时样式与滚动位置，保证后续点击关闭按钮不受影响。
     """
     pdf_path.parent.mkdir(parents=True, exist_ok=True)
 
     capture_loc = _find_result_card_locator(page, fallback_loc=result_loc)
     _wait_element_animation_settled(page, capture_loc, max_wait_sec=2.5)
 
-    # 1. 优先对纯白「发票详情」卡片做元素级高清截图（不带灰底遮罩、顶栏与提示框）
+    # 1. 优先对纯白「发票详情」卡片做脱离 fixed 视口裁切的完整高清截取
     if capture_loc is not None:
         cleaned_dom = False
         try:
             if capture_loc.is_visible():
                 try:
                     capture_loc.evaluate(
-                        """el => {
+                        r"""el => {
                             const touched = [];
+                            const oldScrollX = window.scrollX || 0;
+                            const oldScrollY = window.scrollY || 0;
                             const saveStyle = (node, prop, val) => {
                                 if (!node || !node.style) return;
-                                touched.push([node, prop, node.style.getPropertyValue(prop), node.style.getPropertyPriority(prop)]);
+                                touched.push([
+                                    node,
+                                    prop,
+                                    node.style.getPropertyValue(prop),
+                                    node.style.getPropertyPriority(prop),
+                                ]);
                                 node.style.setProperty(prop, val, 'important');
                             };
 
-                            // 0) 临时隐藏所有位于详情卡片之外的悬浮层（如右下角「提示」浮窗、通知条、客服浮标与灰色半透明遮罩）
-                            const isUnrelated = (node) => node !== el && !node.contains(el) && !el.contains(node);
-                            document.querySelectorAll('*').forEach(node => {
-                                if (!isUnrelated(node)) return;
-                                const cs = window.getComputedStyle(node);
-                                const pos = cs.position;
-                                const cls = (typeof node.className === 'string' ? node.className : '');
-                                const isMaskOrNotice = /t-dialog__mask|el-overlay|ant-modal-mask|t-notification|t-message|el-notification|ant-notification/i.test(cls);
-                                if (pos === 'fixed' || pos === 'sticky' || isMaskOrNotice) {
-                                    saveStyle(node, 'display', 'none');
-                                    saveStyle(node, 'visibility', 'hidden');
-                                    return;
-                                }
-                                // 兜底：若右下角「提示」浮窗采用 absolute 定位，按强特征文本精准隐藏
-                                if (pos === 'absolute') {
-                                    const txt = (node.innerText || '').trim();
-                                    if (txt && txt.length < 400 && (txt.includes('首次使用本平台') || (txt.includes('提示') && txt.includes('12366')))) {
-                                        saveStyle(node, 'display', 'none');
-                                        saveStyle(node, 'visibility', 'hidden');
-                                    }
-                                }
-                            });
+                            // 记录原始卡片宽度，避免解除外层 flex/fixed 后卡片被拉宽变形
+                            const origRect = el.getBoundingClientRect();
+                            const origW = Math.round(origRect.width || 0);
 
-                            // 将卡片的祖先容器背景临时设为纯白，消除边缘 1~15px 灰底渗色
+                            // 0) 沿 el -> body 路径隐藏所有非祖先兄弟分支（彻底清掉顶栏、表单、灰底遮罩与右下角提示窗）
+                            let pathNode = el;
+                            while (pathNode && pathNode.parentElement) {
+                                const parent = pathNode.parentElement;
+                                if (parent === document.documentElement) break;
+                                for (const sib of Array.from(parent.children)) {
+                                    if (sib === pathNode) continue;
+                                    const tag = (sib.tagName || '').toUpperCase();
+                                    if (tag === 'STYLE' || tag === 'LINK' || tag === 'SCRIPT' || tag === 'META' || tag === 'TITLE') {
+                                        continue;
+                                    }
+                                    saveStyle(sib, 'display', 'none');
+                                    saveStyle(sib, 'visibility', 'hidden');
+                                }
+                                pathNode = parent;
+                            }
+
+                            // 1) 解除全部祖先容器（含 fixed 弹窗外框、body、html）的固定定位与视口高度裁切
                             let anc = el.parentElement;
                             while (anc && anc.nodeType === 1) {
+                                const cs = window.getComputedStyle(anc);
                                 saveStyle(anc, 'background', '#ffffff');
                                 saveStyle(anc, 'background-color', '#ffffff');
+                                saveStyle(anc, 'background-image', 'none');
+                                saveStyle(anc, 'position', 'static');
+                                saveStyle(anc, 'top', 'auto');
+                                saveStyle(anc, 'left', 'auto');
+                                saveStyle(anc, 'right', 'auto');
+                                saveStyle(anc, 'bottom', 'auto');
+                                saveStyle(anc, 'inset', 'auto');
+                                saveStyle(anc, 'transform', 'none');
+                                saveStyle(anc, 'margin', '0px');
+                                saveStyle(anc, 'padding', '0px');
+                                saveStyle(anc, 'border', 'none');
+                                saveStyle(anc, 'box-shadow', 'none');
+                                saveStyle(anc, 'width', 'auto');
+                                saveStyle(anc, 'min-width', '0px');
+                                saveStyle(anc, 'max-width', 'none');
+                                saveStyle(anc, 'height', 'auto');
+                                saveStyle(anc, 'min-height', '0px');
+                                saveStyle(anc, 'max-height', 'none');
+                                saveStyle(anc, 'overflow', 'visible');
+                                saveStyle(anc, 'overflow-x', 'visible');
+                                saveStyle(anc, 'overflow-y', 'visible');
+                                if (
+                                    anc !== document.documentElement &&
+                                    anc !== document.body &&
+                                    (cs.display === 'flex' || cs.display === 'inline-flex' || cs.display === 'grid')
+                                ) {
+                                    saveStyle(anc, 'display', 'block');
+                                }
                                 anc = anc.parentElement;
                             }
 
-                            // 1) 卡片本体保证纯白背景、去圆角阴影，展开高度防裁切
+                            // 2) 卡片本体锁定原宽、纯白背景、去圆角阴影，彻底展开高度防截断
+                            saveStyle(el, 'position', 'relative');
+                            saveStyle(el, 'top', 'auto');
+                            saveStyle(el, 'left', 'auto');
+                            saveStyle(el, 'right', 'auto');
+                            saveStyle(el, 'bottom', 'auto');
+                            saveStyle(el, 'inset', 'auto');
+                            saveStyle(el, 'transform', 'none');
+                            saveStyle(el, 'margin', '0px');
+                            if (origW >= 480) {
+                                saveStyle(el, 'width', origW + 'px');
+                                saveStyle(el, 'max-width', origW + 'px');
+                            }
                             saveStyle(el, 'background', '#ffffff');
                             saveStyle(el, 'background-color', '#ffffff');
                             saveStyle(el, 'box-shadow', 'none');
@@ -420,13 +482,21 @@ def _save_page_as_pdf(page, result_loc, pdf_path: Path) -> None:
                             saveStyle(el, 'max-height', 'none');
                             saveStyle(el, 'height', 'auto');
                             saveStyle(el, 'overflow', 'visible');
+                            saveStyle(el, 'overflow-y', 'visible');
 
-                            // 2) 通过计算样式展开卡片内部所有可能截断内容的滚动/限高容器（包含备注底边）
+                            // 3) 展开卡片内部所有可能截断内容的滚动/限高容器（避免误改纯装饰水印层）
                             el.querySelectorAll('*').forEach(node => {
                                 const cs = window.getComputedStyle(node);
                                 const oy = cs.overflowY;
                                 const isBody = node.matches('.t-dialog__body, .el-dialog__body, .ant-modal-body');
-                                if (isBody || ((oy === 'auto' || oy === 'scroll' || oy === 'hidden') && node.scrollHeight > node.clientHeight + 2)) {
+                                const isScrollable = (oy === 'auto' || oy === 'scroll') && node.scrollHeight > node.clientHeight + 2;
+                                const isClippedBlock = (
+                                    oy === 'hidden' &&
+                                    node.clientHeight >= 140 &&
+                                    node.scrollHeight > node.clientHeight + 16 &&
+                                    ((node.innerText || '').trim().length > 0)
+                                );
+                                if (isBody || isScrollable || isClippedBlock) {
                                     saveStyle(node, 'max-height', 'none');
                                     saveStyle(node, 'height', 'auto');
                                     saveStyle(node, 'overflow', 'visible');
@@ -437,8 +507,11 @@ def _save_page_as_pdf(page, result_loc, pdf_path: Path) -> None:
                                 }
                             });
 
-                            // 3) 临时隐藏「打印」「关闭」「×」按钮与底部操作栏
-                            const chromeNodes = el.querySelectorAll('.t-dialog__close, .el-dialog__headerbtn, .ant-modal-close, .t-dialog__footer, .el-dialog__footer, .ant-modal-footer');
+                            // 4) 临时隐藏「打印」「关闭」「×」按钮与底部操作栏
+                            const chromeNodes = el.querySelectorAll(
+                                '.t-dialog__close, .el-dialog__headerbtn, .ant-modal-close, ' +
+                                '.t-dialog__footer, .el-dialog__footer, .ant-modal-footer'
+                            );
                             chromeNodes.forEach(node => saveStyle(node, 'display', 'none'));
                             el.querySelectorAll('button, a.t-button').forEach(btn => {
                                 const t = (btn.innerText || btn.textContent || '').replace(/\s+/g, '');
@@ -446,6 +519,8 @@ def _save_page_as_pdf(page, result_loc, pdf_path: Path) -> None:
                                     saveStyle(btn, 'display', 'none');
                                 }
                             });
+
+                            window.scrollTo(0, 0);
 
                             window.__ivCaptureRestore = () => {
                                 for (let i = touched.length - 1; i >= 0; i--) {
@@ -455,17 +530,90 @@ def _save_page_as_pdf(page, result_loc, pdf_path: Path) -> None:
                                         else node.style.removeProperty(prop);
                                     } catch (e) {}
                                 }
+                                try {
+                                    window.scrollTo(oldScrollX, oldScrollY);
+                                } catch (e) {}
                             };
                         }"""
                     )
                     cleaned_dom = True
-                    page.wait_for_timeout(80)
+                    page.wait_for_timeout(120)
                 except Exception:
                     cleaned_dom = False
 
-                img_bytes = capture_loc.screenshot(type="png", animations="disabled")
-                card_img = Image.open(BytesIO(img_bytes)).convert("RGB")
-                # 四周增加 24px 纯白留白，导出为干净整洁的查验报告 PDF
+                # 计算完整展开后的卡片真实外接框（覆盖所有可见子元素，防止备注/开票人/特别提示漏底）
+                clip_rect = None
+                try:
+                    clip_rect = capture_loc.evaluate(
+                        r"""el => {
+                            const sx = window.scrollX || 0;
+                            const sy = window.scrollY || 0;
+                            const r0 = el.getBoundingClientRect();
+                            let minX = r0.left + sx;
+                            let minY = r0.top + sy;
+                            let maxX = r0.right + sx;
+                            let maxY = Math.max(r0.bottom + sy, r0.top + sy + (el.scrollHeight || 0));
+
+                            el.querySelectorAll('*').forEach(node => {
+                                const cs = window.getComputedStyle(node);
+                                if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.01) {
+                                    return;
+                                }
+                                const r = node.getBoundingClientRect();
+                                if (r.width <= 0 || r.height <= 0) return;
+                                // 仅统计有实际文本、图片或边框内容的可见块，避免大尺寸透明水印层撑大边界
+                                const hasText = (node.innerText || '').trim().length > 0;
+                                const tag = (node.tagName || '').toUpperCase();
+                                const isVisual = (tag === 'IMG' || tag === 'CANVAS' || tag === 'SVG' || tag === 'TABLE');
+                                if (!hasText && !isVisual) return;
+                                minX = Math.min(minX, r.left + sx);
+                                minY = Math.min(minY, r.top + sy);
+                                maxX = Math.max(maxX, r.right + sx);
+                                maxY = Math.max(maxY, r.bottom + sy);
+                            });
+
+                            const docW = Math.max(
+                                document.documentElement.scrollWidth || 0,
+                                document.body ? (document.body.scrollWidth || 0) : 0,
+                                window.innerWidth || 0
+                            );
+                            const docH = Math.max(
+                                document.documentElement.scrollHeight || 0,
+                                document.body ? (document.body.scrollHeight || 0) : 0,
+                                window.innerHeight || 0
+                            );
+                            const x = Math.max(0, Math.floor(minX));
+                            const y = Math.max(0, Math.floor(minY));
+                            const right = Math.min(docW, Math.ceil(maxX));
+                            const bottom = Math.min(docH, Math.ceil(maxY));
+                            const width = Math.max(1, right - x);
+                            const height = Math.max(1, bottom - y);
+                            return { x, y, width, height };
+                        }"""
+                    )
+                except Exception:
+                    clip_rect = None
+
+                img_bytes = None
+                if clip_rect and clip_rect.get("width", 0) >= 200 and clip_rect.get("height", 0) >= 150:
+                    try:
+                        img_bytes = page.screenshot(
+                            full_page=True,
+                            clip=clip_rect,
+                            type="png",
+                            animations="disabled",
+                        )
+                    except Exception:
+                        img_bytes = None
+
+                if img_bytes is None:
+                    # 兜底：整页 full_page=True 截图后按非白内容边界自动精裁（因为卡片外已全隐藏，结果同样干净完整）
+                    raw_bytes = page.screenshot(full_page=True, type="png", animations="disabled")
+                    card_img = _crop_non_white_region(Image.open(BytesIO(raw_bytes)))
+                else:
+                    card_img = Image.open(BytesIO(img_bytes)).convert("RGB")
+
+                # 四周增加 24px 纯白留白，导出为干净整洁的单页完整自适应高度 PDF
                 pad = 24
                 canvas = Image.new("RGB", (card_img.width + pad * 2, card_img.height + pad * 2), (255, 255, 255))
                 canvas.paste(card_img, (pad, pad))
@@ -476,7 +624,9 @@ def _save_page_as_pdf(page, result_loc, pdf_path: Path) -> None:
         finally:
             if cleaned_dom:
                 try:
-                    page.evaluate("() => { if (window.__ivCaptureRestore) { window.__ivCaptureRestore(); delete window.__ivCaptureRestore; } }")
+                    page.evaluate(
+                        "() => { if (window.__ivCaptureRestore) { window.__ivCaptureRestore(); delete window.__ivCaptureRestore; } }"
+                    )
                 except Exception:
                     pass
 

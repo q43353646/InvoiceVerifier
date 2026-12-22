@@ -1723,6 +1723,127 @@ class TestCoreModules(unittest.TestCase):
             self.assertTrue(pdf1.is_file())
             self.assertTrue(pdf1_arch.is_file())
 
+    def test_save_page_as_pdf_tall_fixed_modal_no_truncation(self) -> None:
+        """回归验证：超过 900px 视口高度的 fixed 弹窗（如旅客运输发票）导出 PDF 不得被视口截断下半截。"""
+        import pymupdf
+        from PIL import Image
+        from playwright.sync_api import sync_playwright
+        from core.browser_worker import _save_page_as_pdf
+
+        html = """<!doctype html>
+        <html>
+        <head>
+        <meta charset="utf-8" />
+        <style>
+            html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #222; font-family: "Microsoft YaHei", sans-serif; }
+            .site-header { height: 110px; background: #1e293b; color: #fff; padding: 20px; }
+            .t-dialog__ctx {
+                position: fixed; inset: 0; background: rgba(0,0,0,0.55);
+                overflow: auto; display: flex; align-items: flex-start; justify-content: center;
+                padding: 40px 0; z-index: 1000;
+            }
+            .t-dialog {
+                width: 1080px; background: #ffffff; border-radius: 8px;
+                box-shadow: 0 8px 30px rgba(0,0,0,0.25); padding: 20px 28px; box-sizing: border-box;
+            }
+            .t-dialog__header { display: flex; justify-content: space-between; font-size: 16px; font-weight: 700; padding-bottom: 12px; border-bottom: 1px solid #e2e8f0; }
+            .t-dialog__body { max-height: 680px; overflow-y: auto; padding-top: 12px; }
+            .inv-box { border: 2px solid #9e520a; padding: 16px; }
+            .section-tall { height: 340px; border-bottom: 1px solid #9e520a; display: flex; align-items: center; justify-content: center; }
+            .section-remark { height: 220px; border-top: 1px solid #9e520a; padding: 12px; font-size: 14px; color: #111; }
+            .issuer-row { margin-top: 16px; font-size: 14px; color: #111; }
+            .special-tip { margin-top: 18px; padding: 12px; background: #fff; color: #dc2626; font-size: 15px; font-weight: 700; border: 2px solid #dc2626; }
+            .t-dialog__footer { margin-top: 16px; text-align: center; }
+            .float-notice { position: fixed; right: 20px; bottom: 20px; width: 260px; height: 140px; background: #334155; color: #fff; z-index: 2000; padding: 12px; }
+        </style>
+        </head>
+        <body>
+            <div class="site-header">国家税务总局全国增值税发票查验平台</div>
+            <div class="t-dialog__ctx">
+                <div class="t-dialog">
+                    <div class="t-dialog__header">
+                        <span>发票详情</span>
+                        <span class="t-dialog__close">×</span>
+                    </div>
+                    <div class="t-dialog__body">
+                        <div style="display:flex; justify-content:space-between; margin-bottom:12px;">
+                            <span>当日查验次数：第1次 &nbsp; 查验时间：2026-12-22 17:44:38</span>
+                            <button type="button">打印</button>
+                        </div>
+                        <div class="inv-box">
+                            <div class="section-tall">电子发票（普通发票）· 购买方与销售方信息（高度占位 340px）</div>
+                            <div class="section-tall">旅客运输服务 · 出行人/出发地/到达地表格（高度占位 340px）</div>
+                            <div style="padding:12px 0; font-weight:700;">价税合计（大写） 贰拾叁圆壹角整 &nbsp;&nbsp; （小写）¥23.10</div>
+                            <div class="section-remark">备注：收款人：测试员 复核人：测试复核</div>
+                        </div>
+                        <div class="issuer-row">开票人：测试开票员</div>
+                        <div class="special-tip">特别提示：本平台仅提供所查询发票票面信息的查验结果。若发现发票查验结果与实际交易不符，有权拒收并举报。</div>
+                    </div>
+                    <div class="t-dialog__footer">
+                        <button type="button" id="btn-close">关闭</button>
+                    </div>
+                </div>
+            </div>
+            <div class="float-notice">提示：首次使用本平台，请拨打 12366</div>
+        </body>
+        </html>"""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf_path = Path(tmp) / "tall_invoice_result.pdf"
+            with sync_playwright() as p:
+                browser = None
+                for channel in ("msedge", "chrome", None):
+                    try:
+                        kwargs = {"headless": True}
+                        if channel:
+                            kwargs["channel"] = channel
+                        browser = p.chromium.launch(**kwargs)
+                        break
+                    except Exception:
+                        continue
+                if browser is None:
+                    self.skipTest("No Chromium/Edge/Chrome browser available for Playwright PDF test")
+                try:
+                    ctx = browser.new_context(viewport={"width": 1366, "height": 900})
+                    page = ctx.new_page()
+                    page.set_content(html, wait_until="load")
+                    _save_page_as_pdf(page, page.locator(".t-dialog"), pdf_path)
+
+                    # 验证 DOM 恢复：关闭按钮与外层弹窗必须完整恢复可见
+                    self.assertTrue(page.locator("#btn-close").is_visible())
+                    self.assertTrue(page.locator(".site-header").is_visible())
+                    ctx_pos = page.locator(".t-dialog__ctx").evaluate("el => window.getComputedStyle(el).position")
+                    self.assertEqual(ctx_pos, "fixed")
+                finally:
+                    browser.close()
+
+            self.assertTrue(pdf_path.is_file())
+            doc = pymupdf.open(str(pdf_path))
+            try:
+                self.assertEqual(len(doc), 1)
+                pix = doc[0].get_pixmap(dpi=150)
+                img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+            finally:
+                doc.close()
+
+            # 1. 导出结果高度必须完整突破 900px 视口限制（含 340+340+220+备注+开票人+特别提示+留白）
+            self.assertGreater(img.height, 1100, f"PDF 仍疑似被视口高度截断，实际像素高度仅 {img.height}")
+
+            # 2. 四角留白区域必须为纯白（确认深色顶栏、灰底遮罩、右下角深灰提示窗均已剔除）
+            for pt in ((5, 5), (img.width - 6, 5), (img.width - 6, img.height - 6)):
+                r, g, b = img.getpixel(pt)
+                self.assertTrue(r > 245 and g > 245 and b > 245, f"角落像素非纯白: {pt} -> {(r, g, b)}")
+
+            # 3. 最底部 15% 区域内必须真实存在红色「特别提示」边框/文字像素，证明下半截未被切白
+            bottom_start = int(img.height * 0.85)
+            red_pixels = 0
+            for y in range(bottom_start, img.height):
+                for x in range(0, img.width, 2):
+                    r, g, b = img.getpixel((x, y))
+                    if r > 180 and g < 80 and b < 80:
+                        red_pixels += 1
+            self.assertGreater(red_pixels, 200, f"底部未检测到红色「特别提示」内容（red_pixels={red_pixels}），疑似仍被截断")
+
 
 if __name__ == "__main__":
     unittest.main()
