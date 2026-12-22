@@ -1409,6 +1409,320 @@ class TestCoreModules(unittest.TestCase):
                 self.assertEqual(solver.solve(b"img-bytes", "请输入红色文字"), "A1B2")
                 self.assertEqual(called_paths, [vault_file])
 
+    def test_patch_v2_result_validation_and_negative_result_guard(self) -> None:
+        from core.browser_worker import _is_valid_result_text
+
+        # 1. 正常查验详情（含当前发票号）应当放行
+        valid_txt = "查验时间：2026-12-22 10:00:00 当日查验次数：1次 发票号码：26112000001234567890 价税合计：100.00"
+        ok, reason = _is_valid_result_text(valid_txt, expected_invoice_number="26112000001234567890")
+        self.assertTrue(ok, reason)
+
+        # 2. 「导入查验」上传弹窗必须拦截
+        import_dialog_txt = "导入查验 点击或拖拽文件到此区域上传，文件大小不超过 10MB，支持电子发票 PDF/OFD/XML"
+        ok_imp, _ = _is_valid_result_text(import_dialog_txt, expected_invoice_number="26112000001234567890")
+        self.assertFalse(ok_imp)
+
+        # 3. 串票（结果中的发票号码与当前发票不匹配）必须拦截
+        wrong_num_txt = "查验时间：2026-12-22 10:00:00 当日查验次数：1次 发票号码：99998888777766665555 价税合计：100.00"
+        ok_wrong, _ = _is_valid_result_text(wrong_num_txt, expected_invoice_number="26112000001234567890")
+        self.assertFalse(ok_wrong)
+
+        # 4. 否定结果「查无此票」即便页面背景残留「导入查验」按钮文字，也不应被误杀
+        negative_body_txt = "全国增值税发票查验平台 导入查验 查验结果：查无此票，请核对发票信息后重新输入。"
+        ok_neg, neg_reason = _is_valid_result_text(
+            negative_body_txt,
+            expected_invoice_number="26112000001234567890",
+        )
+        self.assertTrue(ok_neg, neg_reason)
+
+    def test_welcome_notice_dialog_registry_and_interception(self) -> None:
+        import os
+        import uuid as _uuid
+        from PySide6.QtCore import QEvent, QSettings, Qt
+        from PySide6.QtGui import QKeyEvent
+        from PySide6.QtWidgets import QApplication
+        from ui.welcome_notice_dialog import (
+            REPO_URL,
+            WelcomeNoticeDialog,
+            compute_notice_ack_token,
+            is_welcome_notice_acknowledged,
+        )
+
+        # 确保可在无显示或桌面环境下构造 QApplication
+        app = QApplication.instance()
+        if app is None:
+            os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+            app = QApplication([])
+
+        test_org = "InvoiceVerifierTestTmp"
+        test_app = f"NoticeTest_{_uuid.uuid4().hex[:10]}"
+        settings = QSettings(test_org, test_app)
+        settings.clear()
+        settings.sync()
+
+        try:
+            # 1. 首次未确认
+            self.assertFalse(is_welcome_notice_acknowledged(org_name=test_org, app_name=test_app))
+            tok1 = compute_notice_ack_token(machine_guid="guid-A", username="alice")
+            tok2 = compute_notice_ack_token(machine_guid="guid-B", username="alice")
+            self.assertEqual(len(tok1), 64)
+            self.assertNotEqual(tok1, tok2)
+
+            # 2. 3 秒倒计时期间确认按钮禁用，但支持手动点右上角 × 关闭（提前关闭不写入注册表）
+            dlg = WelcomeNoticeDialog(
+                countdown_seconds=3,
+                org_name=test_org,
+                app_name=test_app,
+            )
+            self.assertFalse(dlg.btn_confirm.isEnabled())
+            self.assertIn("(3s)", dlg.btn_confirm.text())
+
+            dlg._on_manual_close()
+            self.assertFalse(is_welcome_notice_acknowledged(org_name=test_org, app_name=test_app))
+
+            # 3. 复制地址按钮写入剪贴板并切换文案
+            dlg2 = WelcomeNoticeDialog(
+                countdown_seconds=3,
+                org_name=test_org,
+                app_name=test_app,
+            )
+            dlg2._on_copy_url()
+            self.assertEqual(QApplication.clipboard().text(), REPO_URL)
+            self.assertEqual(dlg2.btn_copy.text(), "已复制 ✓")
+
+            # 4. 倒计时归零后启用按钮，点击确认写入注册表且二次不再触发
+            for _ in range(3):
+                dlg2._on_countdown_tick()
+            self.assertTrue(dlg2.btn_confirm.isEnabled())
+            self.assertEqual(dlg2.btn_confirm.text(), "我已知晓，开始使用")
+            dlg2._on_confirm_clicked()
+            self.assertTrue(dlg2._acknowledged)
+            self.assertTrue(is_welcome_notice_acknowledged(org_name=test_org, app_name=test_app))
+
+            # 5. 缺图时优雅降级不报错
+            dlg_missing = WelcomeNoticeDialog(
+                countdown_seconds=0,
+                org_name=test_org,
+                app_name=test_app,
+                mascot_filename="nonexistent_mascot.png",
+            )
+            self.assertTrue(dlg_missing.lbl_mascot.isHidden())
+            dlg_missing.close()
+        finally:
+            settings.clear()
+            settings.sync()
+
+    def test_seller_extraction_five_real_invoice_types(self) -> None:
+        from core.seller_extractor import (
+            extract_missing_fields_from_result_text,
+            extract_seller_from_result_text,
+            is_non_invoice_attachment,
+        )
+
+        # 1. 铁路电子客票 -> "中国铁路"（绝不误取购买方名称）
+        rail_txt = (
+            "电子发票（铁路电子客票）\n"
+            "发票号码：26119000001234567890  开票日期：2026年06月16日\n"
+            "购买方名称：中资检验认证有限公司\n"
+            "票价：￥553.00  买票请到12306"
+        )
+        self.assertEqual(extract_seller_from_result_text(rail_txt), "中国铁路")
+
+        # 2. 航空运输电子客票行程单 -> 填开单位
+        air_txt = (
+            "电子发票（航空运输电子客票行程单）\n"
+            "发票号码：26118000001234567890\n"
+            "填开单位：中国南方航空股份有限公司 填开日期：2026年12月14日\n"
+            "合计 CNY 1280.00"
+        )
+        self.assertEqual(extract_seller_from_result_text(air_txt), "中国南方航空股份有限公司")
+
+        # 3. 机票普通发票（双栏名称：买方 + 卖方）
+        flight_normal_txt = (
+            "电子发票（普通发票）\n"
+            "购买方信息 销售方信息\n"
+            "名称：中资检验认证有限公司 统一社会信用代码：91110000123456789X\n"
+            "名称：阿斯兰航空服务（上海）有限公司 统一社会信用代码：91310000987654321Y\n"
+            "项目名称 规格型号 金额\n"
+            "*经纪代理服务*代订机票 1000.00"
+        )
+        self.assertEqual(extract_seller_from_result_text(flight_normal_txt), "阿斯兰航空服务（上海）有限公司")
+
+        # 4. 酒店普通发票（备注含公司开户银行名称，不能误抓开户行）
+        hotel_txt = (
+            "电子发票（普通发票）\n"
+            "名称：中资检验认证有限公司\n"
+            "名称：上海赫程国际旅行社有限公司\n"
+            "项目名称：*旅游服务*代订住宿费\n"
+            "价税合计（小写）¥688.00\n"
+            "备注：公司开户银行名称：中信银行北京崇文门支行 账号：123456789"
+        )
+        self.assertEqual(extract_seller_from_result_text(hotel_txt), "上海赫程国际旅行社有限公司")
+
+        # 5. 滴滴普通发票
+        didi_txt = (
+            "电子发票（普通发票）\n"
+            "购买方信息\n名称：中资检验认证有限公司\n"
+            "销售方信息\n名称：北京滴滴出行科技有限公司 纳税人识别号：91110108MA00112233\n"
+            "货物或应税劳务、服务名称：*运输服务*客运服务费\n"
+            "价税合计（小写）¥33.37"
+        )
+        self.assertEqual(extract_seller_from_result_text(didi_txt), "北京滴滴出行科技有限公司")
+
+        # 6. 缺失字段回填与非发票附件判定
+        extra_f = extract_missing_fields_from_result_text(air_txt)
+        self.assertEqual(extra_f["invoice_number"], "26118000001234567890")
+        self.assertEqual(extra_f["issue_date"], "20261214")
+        self.assertEqual(extra_f["total_amount"], "1280.00")
+
+        self.assertTrue(is_non_invoice_attachment("打车33.37行程单.pdf", "高德打车行程报销单 行程明细"))
+        self.assertFalse(is_non_invoice_attachment("发票.pdf", didi_txt, has_invoice_number=True))
+
+    def test_history_store_cross_batch_dedup_analytics_and_safe_delete(self) -> None:
+        from core.history_store import HistoryStore, export_history_to_excel
+        from core.models import (
+            FAILED_STATUSES,
+            InvoiceRecord,
+            InvoiceType,
+            NON_INVOICE_STATUSES,
+            RETRYABLE_STATUSES,
+            VerifyStatus,
+        )
+
+        self.assertNotIn(VerifyStatus.NON_INVOICE, FAILED_STATUSES)
+        self.assertNotIn(VerifyStatus.NON_INVOICE, RETRYABLE_STATUSES)
+        self.assertIn(VerifyStatus.NON_INVOICE, NON_INVOICE_STATUSES)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            db_path = tmp_dir / "history.db"
+            store = HistoryStore(db_path=db_path)
+
+            f1 = tmp_dir / "inv1.pdf"
+            f1.write_bytes(b"pdf-1")
+            pdf1 = tmp_dir / "inv1_res.pdf"
+            pdf1.write_bytes(b"res-1")
+            pdf1_arch = tmp_dir / "archived_inv1.pdf"
+            pdf1_arch.write_bytes(b"res-1-archived")
+
+            # 批次 1：发票 A（一致，100.00，开票日 2026-11-10，查验日 2026-12-01）
+            r1 = InvoiceRecord(
+                file_path=str(f1),
+                file_name="inv1.pdf",
+                invoice_type=InvoiceType.DIGITAL,
+                invoice_number="26110000000000000001",
+                issue_date="20261110",
+                total_amount="100.00",
+                seller_name="北京滴滴出行科技有限公司",
+                verify_method="平台导入",
+                status=VerifyStatus.SUCCESS_MATCH,
+                verify_time="2026-12-01 09:00:00",
+                result_pdf_name=pdf1.name,
+                elapsed_sec=4.2,
+                message="查验一致",
+            )
+            id1 = store.record_verify_event(r1, batch_id="B1", output_dir=tmp_dir)
+            # 模拟归档后回写新 PDF 路径
+            store.update_result_pdf_path(id1, pdf1_arch)
+
+            # 批次 2：同一发票 A 再次查验（重复 ×2，最新记录金额仍 100.00）
+            r1_dup = InvoiceRecord(
+                file_path=str(f1),
+                file_name="inv1.pdf",
+                invoice_type=InvoiceType.DIGITAL,
+                invoice_number="26110000000000000001",
+                issue_date="20261110",
+                total_amount="100.00",
+                seller_name="北京滴滴出行科技有限公司",
+                verify_method="表单输入",
+                status=VerifyStatus.SUCCESS_MATCH,
+                verify_time="2026-12-05 10:00:00",
+                result_pdf_name=pdf1.name,
+                elapsed_sec=6.0,
+                message="查验一致",
+            )
+            id2 = store.record_verify_event(r1_dup, batch_id="B2", output_dir=tmp_dir)
+
+            # 批次 2：发票 B（已作废，200.00）+ 一条非发票/未解析记录 + 一条无号码查验失败
+            r2 = InvoiceRecord(
+                file_path=str(f1),
+                file_name="inv2.pdf",
+                invoice_type=InvoiceType.VAT_NORMAL,
+                invoice_number="88887777",
+                issue_date="20261202",
+                total_amount="200.00",
+                seller_name="上海赫程国际旅行社有限公司",
+                verify_method="平台导入",
+                status=VerifyStatus.SUCCESS_VOID,
+                verify_time="2026-12-05 10:05:00",
+                elapsed_sec=5.0,
+                message="已作废",
+            )
+            store.record_verify_event(r2, batch_id="B2", output_dir=tmp_dir)
+
+            r_non = InvoiceRecord(
+                file_path=str(f1),
+                file_name="打车行程单.pdf",
+                invoice_type=InvoiceType.UNKNOWN,
+                status=VerifyStatus.NON_INVOICE,
+                verify_time="2026-12-05 10:06:00",
+                elapsed_sec=1.0,
+                message="非发票文件或未识别到发票要素，未提交查验",
+            )
+            store.record_verify_event(r_non, batch_id="B2", output_dir=tmp_dir)
+
+            r_fail = InvoiceRecord(
+                file_path=str(f1),
+                file_name="broken.pdf",
+                invoice_type=InvoiceType.DIGITAL,
+                status=VerifyStatus.FAILED_VERIFY,
+                verify_time="2026-12-05 10:07:00",
+                elapsed_sec=8.0,
+                message="超时",
+            )
+            store.record_verify_event(r_fail, batch_id="B2", output_dir=tmp_dir)
+
+            # 1. 跨批次重复统计、相邻归组排序与归档路径回写检查
+            q_all = store.query_history()
+            inv_seq = [row["invoice_number"] for row in q_all["rows"]]
+            # 同一发票号码（26110000000000000001）的两次跨批次查验必须紧贴排在一起
+            a_indices = [i for i, v in enumerate(inv_seq) if v == "26110000000000000001"]
+            self.assertEqual(len(a_indices), 2)
+            self.assertEqual(a_indices[1] - a_indices[0], 1)
+
+            q_dup = store.query_history(only_duplicates=True)
+            self.assertEqual(q_dup["total"], 2)
+            self.assertTrue(all(row["dup_count"] == 2 for row in q_dup["rows"]))
+            by_id = {row["id"]: row for row in q_dup["rows"]}
+            self.assertEqual(Path(by_id[id1]["result_pdf_path"]).name, pdf1_arch.name)
+
+            # 2. 按开票日期筛选（只命中 2026-11 月的发票 A 两条流水）
+            q_issue = store.query_history(date_field="issue_date", start_date="2026-11-01", end_date="2026-11-30")
+            self.assertEqual(q_issue["total"], 2)
+
+            # 3. 统计分析：范围内去重（发票 A 只算 1 张 100.00，B 算 1 张异常作废，fail 算 1 张失败，non_invoice 不入分母）
+            ana = store.get_analytics(date_field="verify_time", start_date="2026-12-01", end_date="2026-12-31")
+            self.assertEqual(ana["unique_invoice_count"], 3)  # A + B + broken(fail)
+            self.assertAlmostEqual(ana["valid_total_amount"], 100.0, places=2)
+            self.assertEqual(ana["abnormal_total"], 1)
+            self.assertEqual(ana["void_count"], 1)
+            self.assertEqual(ana["dup_warning_count"], 2)
+            self.assertEqual(ana["non_invoice_count"], 1)
+            self.assertEqual(ana["total_runs"], 4)  # 排除 non_invoice 后的有效总流水
+            self.assertEqual(ana["success_runs"], 3)
+            self.assertAlmostEqual(ana["success_rate"], 75.0, places=1)  # 3/4
+
+            # 4. 导出 Excel 台账
+            xlsx = export_history_to_excel(store.query_all_filtered(), tmp_dir / "hist.xlsx")
+            self.assertTrue(xlsx.is_file())
+
+            # 5. 删除仅删库记录，绝不删除磁盘原发票与 PDF 文件
+            deleted = store.delete_records([id1, id2])
+            self.assertEqual(deleted, 2)
+            self.assertTrue(f1.is_file())
+            self.assertTrue(pdf1.is_file())
+            self.assertTrue(pdf1_arch.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

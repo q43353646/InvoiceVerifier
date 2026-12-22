@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from PySide6.QtCore import QEvent, Qt
+from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QApplication,
@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSizePolicy,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -41,8 +42,10 @@ from core.config_manager import (
     save_config,
 )
 from core.excel_exporter import StateManager
+from core.history_store import HistoryStore
 from core.models import (
     FAILED_STATUSES,
+    NON_INVOICE_STATUSES,
     SKIPPED_STATUSES,
     TERMINAL_SUCCESS_STATUSES,
     InvoiceRecord,
@@ -50,33 +53,45 @@ from core.models import (
     format_elapsed_short,
     format_total_time,
 )
-from core.pdf_parser import scan_invoice_folder
+from core.pdf_parser import parse_invoice_pdf, scan_invoice_folder
+from ui.analytics_page import AnalyticsPage
 from ui.branding import asset_path, load_hidpi_pixmap, make_app_icon
 from ui.captcha_dialog import CaptchaDialog
+from ui.history_page import HistoryPage
+from ui.home_readme_page import HomeReadmePage
 from ui.settings_dialog import SettingsDialog
+from ui.welcome_notice_dialog import show_welcome_notice_if_needed, show_welcome_notice_preview
 from ui.widgets import DoneDialog, EmptyStateOverlay, MethodTag, StatusPill, wrap_pill_widget
 
 APP_TITLE = "国家税务局发票自动查验工具"
-APP_VERSION = "v1.3.1"
+APP_VERSION = "v1.4.0"
 ARCHIVE_TOOLTIP = (
     "保留原发票不动，在查验输出目录下新建归档文件夹，按原文件夹结构复制改名后的原件与查验截图"
 )
 
 
 class MainWindow(QMainWindow):
-    def __init__(self) -> None:
+    NAV_HOME = 0
+    NAV_VERIFY = 1
+    NAV_HISTORY = 2
+    NAV_ANALYTICS = 3
+
+    def __init__(self, history_store: Optional[HistoryStore] = None) -> None:
         super().__init__()
         self.setWindowTitle(f"{APP_TITLE} {APP_VERSION}")
         self.setWindowIcon(make_app_icon())
-        self.resize(1240, 840)
-        self.setMinimumSize(1080, 740)
+        self.resize(1380, 860)
+        self.setMinimumSize(1180, 760)
 
         self.config = load_config()
+        self.history_store = history_store if history_store is not None else HistoryStore()
         self.records: List[InvoiceRecord] = []
         self.worker: Optional[VerifyWorker] = None
         self.active_filter: str = "all"
         self.llm_conn_badge_text: str = "未测试"
         self._log_expanded: bool = False
+        self._welcome_notice_checked: bool = False
+        self._custom_reverify_output_dir: Optional[str] = None
 
         self._build_ui()
         self._load_last_paths()
@@ -114,7 +129,93 @@ class MainWindow(QMainWindow):
         central = QWidget()
         central.setObjectName("CentralWidget")
         self.setCentralWidget(central)
-        layout = QVBoxLayout(central)
+        shell_layout = QHBoxLayout(central)
+        shell_layout.setContentsMargins(0, 0, 0, 0)
+        shell_layout.setSpacing(0)
+
+        # 左侧固定工作台导航栏（176px）
+        sidebar = QFrame()
+        sidebar.setObjectName("LeftSidebar")
+        sidebar.setFixedWidth(176)
+        sb_lay = QVBoxLayout(sidebar)
+        sb_lay.setContentsMargins(12, 16, 12, 12)
+        sb_lay.setSpacing(6)
+
+        # 品牌区
+        brand_row = QHBoxLayout()
+        brand_row.setSpacing(8)
+        lbl_sb_icon = QLabel()
+        lbl_sb_icon.setStyleSheet("background: transparent;")
+        sb_pix = load_hidpi_pixmap(asset_path("app_icon.png"), 30, self)
+        if not sb_pix.isNull():
+            lbl_sb_icon.setPixmap(sb_pix)
+            lbl_sb_icon.setFixedSize(32, 32)
+        brand_row.addWidget(lbl_sb_icon, 0, Qt.AlignVCenter)
+
+        brand_txt = QVBoxLayout()
+        brand_txt.setSpacing(1)
+        lbl_sb_title = QLabel("发票自动查验工具")
+        lbl_sb_title.setObjectName("SidebarBrandTitle")
+        lbl_sb_ver = QLabel(APP_VERSION)
+        lbl_sb_ver.setObjectName("SidebarBrandVer")
+        brand_txt.addWidget(lbl_sb_title)
+        brand_txt.addWidget(lbl_sb_ver)
+        brand_row.addLayout(brand_txt, 1)
+        sb_lay.addLayout(brand_row)
+        sb_lay.addSpacing(14)
+
+        # 4 个导航项
+        self.nav_group = QButtonGroup(self)
+        self.nav_group.setExclusive(True)
+        self.nav_buttons: dict[int, QPushButton] = {}
+        for nav_idx, nav_label in (
+            (self.NAV_HOME, "首页"),
+            (self.NAV_VERIFY, "发票查验"),
+            (self.NAV_HISTORY, "查验历史"),
+            (self.NAV_ANALYTICS, "统计分析"),
+        ):
+            nb = QPushButton(nav_label)
+            nb.setObjectName("NavItemBtn")
+            nb.setCheckable(True)
+            nb.setCursor(Qt.PointingHandCursor)
+            nb.setFixedHeight(38)
+            if nav_idx == self.NAV_VERIFY:
+                nb.setChecked(True)
+            nb.clicked.connect(lambda _=False, idx=nav_idx: self._switch_nav_page(idx))
+            self.nav_group.addButton(nb, nav_idx)
+            self.nav_buttons[nav_idx] = nb
+            sb_lay.addWidget(nb)
+
+        sb_lay.addStretch(1)
+
+        div_line = QFrame()
+        div_line.setFixedHeight(1)
+        div_line.setStyleSheet("background-color: #E2E8F0; border: none;")
+        sb_lay.addWidget(div_line)
+        sb_lay.addSpacing(4)
+
+        self.btn_sidebar_opensource = QPushButton("开源免费 · GitHub")
+        self.btn_sidebar_opensource.setObjectName("SidebarFooterLink")
+        self.btn_sidebar_opensource.setCursor(Qt.PointingHandCursor)
+        self.btn_sidebar_opensource.setToolTip("查看开源免费声明与 GitHub 官方仓库")
+        self.btn_sidebar_opensource.clicked.connect(self._open_opensource_notice_preview)
+        sb_lay.addWidget(self.btn_sidebar_opensource)
+
+        shell_layout.addWidget(sidebar)
+
+        # 右侧多页堆叠内容区
+        self.pages = QStackedWidget()
+        shell_layout.addWidget(self.pages, 1)
+
+        # Page 0: 首页（README）
+        self.home_page = HomeReadmePage(APP_TITLE, APP_VERSION, parent=self)
+        self.home_page.start_verify_requested.connect(lambda: self._switch_nav_page(self.NAV_VERIFY))
+        self.pages.addWidget(self.home_page)
+
+        # Page 1: 发票查验（保留完整原有功能页面）
+        verify_page = QWidget()
+        verify_page.setObjectName("CentralWidget")
+        layout = QVBoxLayout(verify_page)
         layout.setSpacing(12)
         layout.setContentsMargins(16, 14, 16, 14)
 
@@ -488,6 +589,114 @@ class MainWindow(QMainWindow):
         log_vbox.addWidget(self.log_box)
         layout.addWidget(log_card)
 
+        self.pages.addWidget(verify_page)
+
+        # Page 2: 查验历史
+        self.history_page = HistoryPage(self.history_store, parent=self)
+        self.history_page.reverify_requested.connect(self._load_reverify_queue_from_history)
+        self.pages.addWidget(self.history_page)
+
+        # Page 3: 统计分析
+        self.analytics_page = AnalyticsPage(self.history_store, parent=self)
+        self.analytics_page.jump_to_duplicate_history.connect(self._on_jump_to_duplicate_history)
+        self.pages.addWidget(self.analytics_page)
+
+        # 启动默认停留在「发票查验」页
+        self.pages.setCurrentIndex(self.NAV_VERIFY)
+
+    def _switch_nav_page(self, page_idx: int) -> None:
+        btn = self.nav_buttons.get(page_idx)
+        if btn is not None:
+            btn.setChecked(True)
+        self.pages.setCurrentIndex(page_idx)
+        if page_idx == self.NAV_HISTORY:
+            self.history_page.refresh_data()
+        elif page_idx == self.NAV_ANALYTICS:
+            self.analytics_page.refresh_data()
+        elif page_idx == self.NAV_VERIFY:
+            self._update_empty_state()
+
+    def _open_opensource_notice_preview(self) -> None:
+        show_welcome_notice_preview(self)
+
+    def _on_jump_to_duplicate_history(
+        self,
+        date_field: str,
+        start_date: str,
+        end_date: str,
+        preset_key: str = "",
+    ) -> None:
+        self.history_page.apply_external_filter(
+            date_field=date_field,
+            start_date=start_date,
+            end_date=end_date,
+            only_duplicates=True,
+            preset_key=preset_key or None,
+        )
+        btn = self.nav_buttons.get(self.NAV_HISTORY)
+        if btn is not None:
+            btn.setChecked(True)
+        self.pages.setCurrentIndex(self.NAV_HISTORY)
+
+    def _load_reverify_queue_from_history(self, file_paths: List[str]) -> None:
+        if self.worker is not None and self.worker.isRunning():
+            QMessageBox.warning(self, "正在查验中", "当前已有正在运行的查验任务，请先等待结束或点击停止后再重查。")
+            return
+
+        existing_files = [Path(p).resolve() for p in file_paths if p and Path(p).is_file()]
+        if not existing_files:
+            QMessageBox.information(self, "提示", "所选历史记录的原发票文件均已移动或不存在。")
+            return
+
+        parents = [p.parent for p in existing_files]
+        unique_parents = list(dict.fromkeys(parents))
+        if len(unique_parents) == 1:
+            base_dir = unique_parents[0]
+            self._custom_reverify_output_dir = None
+        else:
+            try:
+                base_dir = Path(os.path.commonpath([str(d) for d in unique_parents]))
+                self._custom_reverify_output_dir = None
+            except ValueError:
+                base_dir = unique_parents[0]
+                self._custom_reverify_output_dir = str(base_dir / "查验输出_重查")
+
+        self.edit_in_dir.setText(str(base_dir))
+        self._sync_output_dir_display()
+
+        reverify_records: List[InvoiceRecord] = []
+        skipped_non_inv = 0
+        for fpath in existing_files:
+            rec = parse_invoice_pdf(fpath, config=self.config)
+            if rec.status in NON_INVOICE_STATUSES:
+                skipped_non_inv += 1
+                continue
+            try:
+                rel_dir = fpath.parent.relative_to(base_dir)
+                rec.extra["source_folder"] = "" if str(rel_dir) == "." else rel_dir.as_posix()
+            except ValueError:
+                rec.extra["source_folder"] = fpath.parent.name
+            if rec.is_verify_ready() or fpath.suffix.lower() in (".pdf", ".ofd", ".xml"):
+                rec.status = VerifyStatus.PENDING
+                rec.message = "来自查验历史：待重新查验"
+            reverify_records.append(rec)
+
+        if not reverify_records:
+            QMessageBox.information(self, "无法加入队列", "所选文件均被识别为非发票/未解析，无法提交查验。")
+            return
+
+        self.records = reverify_records
+        self._switch_nav_page(self.NAV_VERIFY)
+        self._render_table()
+        self._update_stats()
+        self.progress.setValue(0)
+        self.lbl_pct.setText("0%")
+        self._set_busy_ui(None)
+        extra_tip = f"（已自动跳过 {skipped_non_inv} 份非发票）" if skipped_non_inv else ""
+        self._append_log(
+            f"[历史重查] 已加载 {len(reverify_records)} 份发票到查验队列{extra_tip}，请点击「2. 开始批量查验」重新查验。"
+        )
+
     # ------------------------------------------------------------------
     # 目录与路径
     # ------------------------------------------------------------------
@@ -495,6 +704,8 @@ class MainWindow(QMainWindow):
         return self.edit_in_dir.text().strip()
 
     def _output_dir(self) -> str:
+        if self._custom_reverify_output_dir:
+            return self._custom_reverify_output_dir
         in_dir = self._input_dir()
         return str(Path(in_dir) / "查验输出") if in_dir else ""
 
@@ -522,6 +733,7 @@ class MainWindow(QMainWindow):
         start_dir = self._input_dir() or ""
         d = QFileDialog.getExistingDirectory(self, "选择发票文件夹", start_dir)
         if d:
+            self._custom_reverify_output_dir = None
             self.edit_in_dir.setText(d)
             self._sync_output_dir_display()
             self.config.setdefault("paths", {})["last_input_dir"] = d
@@ -642,6 +854,7 @@ class MainWindow(QMainWindow):
     # 扫描与查验流程
     # ------------------------------------------------------------------
     def _scan_pdfs(self) -> None:
+        self._custom_reverify_output_dir = None
         in_dir = self._input_dir()
         if not in_dir or not Path(in_dir).is_dir():
             QMessageBox.warning(self, "提示", "请先选择有效的发票文件夹。")
@@ -690,6 +903,8 @@ class MainWindow(QMainWindow):
             return "running", "查验中"
         if st in FAILED_STATUSES:
             return "fail", st.value
+        if st in NON_INVOICE_STATUSES:
+            return "neutral", st.value
         if st in SKIPPED_STATUSES:
             return "pending", st.value
         return "pending", st.value
@@ -750,7 +965,9 @@ class MainWindow(QMainWindow):
     def _update_stats(self) -> None:
         total = len(self.records)
         success = sum(1 for r in self.records if r.status in TERMINAL_SUCCESS_STATUSES)
-        skipped = sum(1 for r in self.records if r.status in SKIPPED_STATUSES)
+        skipped = sum(
+            1 for r in self.records if r.status in SKIPPED_STATUSES or r.status in NON_INVOICE_STATUSES
+        )
         failed = sum(1 for r in self.records if r.status in FAILED_STATUSES)
         pending = sum(1 for r in self.records if r.status in (VerifyStatus.PENDING, VerifyStatus.RUNNING))
         total_elapsed = sum(max(0.0, float(r.elapsed_sec or 0.0)) for r in self.records)
@@ -810,6 +1027,7 @@ class MainWindow(QMainWindow):
             retry_failed_only=retry_failed_only,
             source_root=in_dir,
             archive_enabled=archive_on,
+            history_store=self.history_store,
             parent=self,
         )
         self.worker.log_message.connect(self._append_log)
@@ -870,7 +1088,9 @@ class MainWindow(QMainWindow):
         total = len(self.records)
         success = sum(1 for r in self.records if r.status in TERMINAL_SUCCESS_STATUSES)
         failed = sum(1 for r in self.records if r.status in FAILED_STATUSES)
-        skipped = sum(1 for r in self.records if r.status in SKIPPED_STATUSES)
+        skipped = sum(
+            1 for r in self.records if r.status in SKIPPED_STATUSES or r.status in NON_INVOICE_STATUSES
+        )
         total_elapsed = sum(max(0.0, float(r.elapsed_sec or 0.0)) for r in self.records)
         summary_lines = [
             f"总计 {total} 张 ｜ 成功 {success} 张 ｜ 失败 {failed} 张 ｜ 跳过 {skipped} 张 ｜ "
@@ -900,6 +1120,17 @@ class MainWindow(QMainWindow):
         self._set_busy_ui(None)
         self._append_log(f"[严重错误] {err_msg}")
         QMessageBox.critical(self, "运行出错", err_msg)
+
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        if not self._welcome_notice_checked:
+            self._welcome_notice_checked = True
+            QTimer.singleShot(0, self._maybe_show_welcome_notice)
+
+    def _maybe_show_welcome_notice(self) -> None:
+        if not self.isVisible():
+            return
+        show_welcome_notice_if_needed(self)
 
     def _open_settings(self) -> None:
         dlg = SettingsDialog(self.config, parent=self)

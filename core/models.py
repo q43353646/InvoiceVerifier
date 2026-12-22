@@ -26,6 +26,7 @@ class VerifyStatus(str, Enum):
     FAILED_PARSE = "解析失败"
     FAILED_VERIFY = "查验失败"
     FAILED_WEB_BUSY = "失败（网页繁忙）"
+    NON_INVOICE = "非发票/未解析"
 
 
 TERMINAL_SUCCESS_STATUSES = {
@@ -45,6 +46,10 @@ FAILED_STATUSES = {
 SKIPPED_STATUSES = {
     VerifyStatus.SKIPPED_SCANNED,
     VerifyStatus.SKIPPED_DONE,
+}
+
+NON_INVOICE_STATUSES = {
+    VerifyStatus.NON_INVOICE,
 }
 
 RETRYABLE_STATUSES = {

@@ -12,6 +12,7 @@ from openpyxl.utils import get_column_letter
 from core.models import (
     FAILED_STATUSES,
     InvoiceRecord,
+    NON_INVOICE_STATUSES,
     SKIPPED_STATUSES,
     TERMINAL_SUCCESS_STATUSES,
     VerifyStatus,
@@ -183,6 +184,8 @@ def export_to_excel(records: List[InvoiceRecord], output_dir: str | Path) -> Pat
     fill_green = PatternFill(start_color="E2EFDA", end_color="E2EFDA", fill_type="solid")
     fill_red = PatternFill(start_color="FCE4D6", end_color="FCE4D6", fill_type="solid")
     fill_yellow = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")
+    fill_neutral = PatternFill(start_color="F1F5F9", end_color="F1F5F9", fill_type="solid")
+    neutral_font = Font(name="Microsoft YaHei", size=10, color="64748B")
 
     _style_header_row(ws, headers, header_fill, header_font, border)
 
@@ -218,12 +221,14 @@ def export_to_excel(records: List[InvoiceRecord], output_dir: str | Path) -> Pat
             status_fill = fill_green
         elif rec.status in (VerifyStatus.SUCCESS_VOID, VerifyStatus.SUCCESS_RED, VerifyStatus.SUCCESS_MISMATCH):
             status_fill = fill_red
+        elif rec.status in NON_INVOICE_STATUSES:
+            status_fill = fill_neutral
         elif rec.status in FAILED_STATUSES or rec.status in SKIPPED_STATUSES:
             status_fill = fill_yellow
 
         for col_idx in range(1, len(headers) + 1):
             cell = ws.cell(row=row_num, column=col_idx)
-            cell.font = body_font
+            cell.font = neutral_font if (col_idx == 9 and rec.status in NON_INVOICE_STATUSES) else body_font
             cell.border = border
             cell.alignment = Alignment(
                 horizontal="center" if col_idx in (1, 3, 4, 6, 8, 9, 11, 14, 16, 17) else "left",
@@ -255,9 +260,10 @@ def export_to_excel(records: List[InvoiceRecord], output_dir: str | Path) -> Pat
             bucket["success"] += 1
         elif rec.status in FAILED_STATUSES:
             bucket["failed"] += 1
-        elif rec.status in SKIPPED_STATUSES:
+        elif rec.status in SKIPPED_STATUSES or rec.status in NON_INVOICE_STATUSES:
             bucket["skipped"] += 1
-        bucket["amount"] += _parse_amount(rec)
+        if rec.status not in NON_INVOICE_STATUSES:
+            bucket["amount"] += _parse_amount(rec)
 
     grand = {"total": 0, "success": 0, "failed": 0, "skipped": 0, "amount": 0.0}
     row_num = 2

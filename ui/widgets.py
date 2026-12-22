@@ -20,6 +20,7 @@ _PILL_STYLES = {
     "amber": "background-color:#FEF3C7; color:#D97706; border:1px solid #FDE68A;",
     "fail": "background-color:#FEE2E2; color:#DC2626; border:1px solid #FECACA;",
     "pending": "background-color:#F1F5F9; color:#64748B; border:1px solid #E2E8F0;",
+    "neutral": "background-color:#F1F5F9; color:#64748B; border:1px solid #CBD5E1;",
     "running": "background-color:#E0F2FE; color:#0284C7; border:1px solid #BAE6FD;",
     # 表格「填入方式」小标签：导入（蓝底）/ 填写（浅灰底）
     "import": "background-color:#DBEAFE; color:#1D4ED8; border:1px solid #BFDBFE;",
@@ -44,7 +45,7 @@ class MethodTag(QLabel):
             "border-radius:8px; padding:1px 8px; font-size:11px; "
             "font-weight:600; "
         )
-        self.setStyleSheet(base + _PILL_STYLES.get(variant, _PILL_STYLES["none"]))
+        self.setStyleSheet(f"QLabel#MethodTag {{ {base}{_PILL_STYLES.get(variant, _PILL_STYLES['none'])} }}")
 
 
 class StatusPill(QLabel):
@@ -63,12 +64,12 @@ class StatusPill(QLabel):
             "border-radius:10px; padding:3px 10px; font-size:11.5px; "
             "font-weight:600; "
         )
-        self.setStyleSheet(base + _PILL_STYLES.get(variant, _PILL_STYLES["pending"]))
+        self.setStyleSheet(f"QLabel#StatusPill {{ {base}{_PILL_STYLES.get(variant, _PILL_STYLES['pending'])} }}")
 
 
 def wrap_pill_widget(pill: QLabel) -> QWidget:
     holder = QWidget()
-    holder.setStyleSheet("background: transparent;")
+    holder.setStyleSheet(".QWidget { background: transparent; }")
     lay = QHBoxLayout(holder)
     lay.setContentsMargins(0, 0, 0, 0)
     lay.setSpacing(0)

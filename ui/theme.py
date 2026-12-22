@@ -5,7 +5,7 @@ from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QApplication
 
 FLUENT_QSS = """
-/* 国家税务局发票自动查验工具 v1.3.1 - Windows 11 浅色 Fluent 卡片风 */
+/* 国家税务局发票自动查验工具 v1.4.0 - Windows 11 浅色 Fluent 卡片风 */
 QMainWindow, QDialog {
     background-color: #F3F6FB;
     font-family: "Microsoft YaHei", "Microsoft YaHei UI", "PingFang SC", sans-serif;
@@ -104,7 +104,7 @@ QGroupBox::title {
 }
 
 /* 输入框与下拉框 */
-QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QDateEdit {
     background-color: #FFFFFF;
     border: 1px solid #CBD5E1;
     border-radius: 8px;
@@ -113,8 +113,154 @@ QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
     min-height: 18px;
 }
 
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QDateEdit:focus {
     border: 1.5px solid #1E88E5;
+}
+
+QDateEdit:disabled {
+    background-color: #F8FAFC;
+    color: #94A3B8;
+    border-color: #E2E8F0;
+}
+
+QDateEdit#FluentDateEdit {
+    background-color: #FFFFFF;
+    border: 1px solid #CBD5E1;
+    border-radius: 8px;
+    padding: 4px 8px;
+    color: #0F172A;
+    font-size: 12.5px;
+    min-height: 20px;
+}
+
+QDateEdit#FluentDateEdit:hover {
+    border-color: #94A3B8;
+}
+
+QDateEdit#FluentDateEdit:focus {
+    border: 1.5px solid #10B981;
+}
+
+QDateEdit#FluentDateEdit::drop-down {
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
+    width: 22px;
+    border: none;
+    background: transparent;
+}
+
+/* 全局浅色 Fluent 悬浮提示框（彻底修复 Windows 深色模式下 Tooltip 变黑方框） */
+QToolTip {
+    background-color: #FFFFFF;
+    color: #0F172A;
+    border: 1px solid #CBD5E1;
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-family: "Microsoft YaHei", "Microsoft YaHei UI", sans-serif;
+    font-size: 12px;
+}
+
+/* 现代浅色 Fluent 弹出日历 */
+QCalendarWidget#FluentCalendar {
+    background-color: #FFFFFF;
+    border: 1px solid #E2E8F0;
+    border-radius: 12px;
+}
+
+QCalendarWidget#FluentCalendar QWidget#qt_calendar_navigationbar {
+    background-color: #F8FAFC;
+    border-bottom: 1px solid #E2E8F0;
+    min-height: 36px;
+    padding: 2px 6px;
+}
+
+QCalendarWidget#FluentCalendar QToolButton {
+    background-color: transparent;
+    color: #0F172A;
+    border: none;
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-size: 13px;
+    font-weight: 600;
+}
+
+QCalendarWidget#FluentCalendar QToolButton:hover {
+    background-color: #ECFDF5;
+    color: #059669;
+}
+
+QCalendarWidget#FluentCalendar QToolButton#qt_calendar_prevmonth,
+QCalendarWidget#FluentCalendar QToolButton#qt_calendar_nextmonth {
+    font-size: 18px;
+    font-weight: 700;
+    min-width: 26px;
+    padding: 0px 4px;
+    color: #475569;
+}
+
+QCalendarWidget#FluentCalendar QToolButton::menu-indicator {
+    image: none;
+    width: 0px;
+}
+
+QCalendarWidget#FluentCalendar QSpinBox {
+    background-color: #FFFFFF;
+    color: #0F172A;
+    border: 1px solid #CBD5E1;
+    border-radius: 6px;
+    padding: 2px 6px;
+    font-size: 12.5px;
+    font-weight: 600;
+    selection-background-color: #DCFCE7;
+    selection-color: #065F46;
+}
+
+QCalendarWidget#FluentCalendar QMenu {
+    background-color: #FFFFFF;
+    color: #0F172A;
+    border: 1px solid #CBD5E1;
+    border-radius: 8px;
+    padding: 4px;
+}
+
+QCalendarWidget#FluentCalendar QMenu::item {
+    padding: 5px 14px;
+    border-radius: 4px;
+}
+
+QCalendarWidget#FluentCalendar QMenu::item:selected {
+    background-color: #ECFDF5;
+    color: #059669;
+}
+
+QCalendarWidget#FluentCalendar QAbstractItemView:enabled {
+    background-color: #FFFFFF;
+    color: #1E293B;
+    font-size: 12.5px;
+    outline: 0;
+    selection-background-color: #10B981;
+    selection-color: #FFFFFF;
+}
+
+QCalendarWidget#FluentCalendar QAbstractItemView:disabled {
+    color: #CBD5E1;
+}
+
+QCheckBox::indicator {
+    width: 15px;
+    height: 15px;
+    border: 1.5px solid #94A3B8;
+    border-radius: 4px;
+    background-color: #FFFFFF;
+}
+
+QCheckBox::indicator:hover {
+    border-color: #10B981;
+}
+
+QCheckBox::indicator:checked {
+    background-color: #10B981;
+    border: 1.5px solid #059669;
 }
 
 QLineEdit:read-only, QLineEdit#DirLockEdit {
@@ -525,6 +671,150 @@ QLabel#DoneSummary {
 QLabel#DonePath {
     font-size: 11.5px;
     color: #64748B;
+}
+
+/* 左侧固定工作台导航栏 */
+QFrame#LeftSidebar {
+    background-color: #F8FAFC;
+    border-right: 1px solid #E5E7EB;
+}
+
+QLabel#SidebarBrandTitle {
+    font-size: 13.5px;
+    font-weight: 700;
+    color: #0F172A;
+    background: transparent;
+}
+
+QLabel#SidebarBrandVer {
+    font-size: 11px;
+    font-weight: 600;
+    color: #059669;
+    background: transparent;
+}
+
+QPushButton#NavItemBtn {
+    background-color: transparent;
+    color: #475569;
+    border: none;
+    border-left: 3px solid transparent;
+    border-radius: 8px;
+    padding: 10px 12px;
+    text-align: left;
+    font-size: 13px;
+    font-weight: 500;
+}
+
+QPushButton#NavItemBtn:hover {
+    background-color: #F1F5F9;
+    color: #0F172A;
+}
+
+QPushButton#NavItemBtn:checked {
+    background-color: #ECFDF5;
+    color: #059669;
+    font-weight: 700;
+    border-left: 3px solid #10B981;
+}
+
+QPushButton#SidebarFooterLink {
+    background-color: transparent;
+    color: #64748B;
+    border: none;
+    border-radius: 6px;
+    padding: 6px 8px;
+    font-size: 11.5px;
+    font-weight: 500;
+    text-align: left;
+}
+
+QPushButton#SidebarFooterLink:hover {
+    background-color: #EFF6FF;
+    color: #2563EB;
+}
+
+/* 新增页面标题与辅助按钮 */
+QLabel#PageTitle {
+    font-size: 17px;
+    font-weight: 700;
+    color: #0F172A;
+    background: transparent;
+}
+
+QPushButton#HomeStartBtn, QPushButton#EmeraldBtn {
+    background-color: #10B981;
+    color: #FFFFFF;
+    border: none;
+    border-radius: 8px;
+    padding: 7px 15px;
+    font-weight: 600;
+}
+
+QPushButton#HomeStartBtn:hover, QPushButton#EmeraldBtn:hover {
+    background-color: #059669;
+}
+
+QPushButton#DupToggleBtn {
+    background-color: #F8FAFC;
+    color: #475569;
+    border: 1px solid #CBD5E1;
+    border-radius: 8px;
+    padding: 6px 12px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+QPushButton#DupToggleBtn:hover {
+    background-color: #FFFBEB;
+    border-color: #FCD34D;
+    color: #B45309;
+}
+
+QPushButton#DupToggleBtn:checked {
+    background-color: #FEF3C7;
+    color: #B45309;
+    border: 1.5px solid #F59E0B;
+}
+
+QPushButton#InlineLinkBtn {
+    background-color: transparent;
+    color: #2563EB;
+    border: none;
+    padding: 0px 2px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+QPushButton#InlineLinkBtn:hover {
+    color: #1D4ED8;
+    text-decoration: underline;
+}
+
+QPushButton#TableLinkBtn {
+    background-color: #F8FAFC;
+    color: #2563EB;
+    border: 1px solid #E2E8F0;
+    border-radius: 6px;
+    padding: 2px 7px;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+QPushButton#TableLinkBtn:hover {
+    background-color: #EFF6FF;
+    border-color: #93C5FD;
+}
+
+QPushButton#TableLinkBtn:disabled {
+    background-color: #F8FAFC;
+    color: #CBD5E1;
+    border-color: #F1F5F9;
+}
+
+QTextBrowser#ReadmeBrowser {
+    background-color: #FFFFFF;
+    color: #334155;
+    border: none;
 }
 """
 

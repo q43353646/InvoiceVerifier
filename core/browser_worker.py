@@ -23,15 +23,25 @@ from core.archive_manager import (
 from core.captcha_solver import create_captcha_solver
 from core.config_manager import load_selectors
 from core.excel_exporter import StateManager, export_to_excel
+from core.history_store import HistoryStore
 from core.models import (
     FAILED_STATUSES,
     InvoiceRecord,
     InvoiceType,
+    NON_INVOICE_STATUSES,
     RETRYABLE_STATUSES,
     TERMINAL_SUCCESS_STATUSES,
     VerifyStatus,
     format_total_time,
 )
+from core.seller_extractor import (
+    extract_missing_fields_from_result_text,
+    extract_seller_from_result_text,
+)
+
+
+class NonInvoiceError(RuntimeError):
+    """明确表示文件为非发票附件或未能解析出任何查验要素，未提交查验。"""
 
 # 查验结果页出现的强特征关键词（即便结果不放在特定 dialog 里，也能精准识别已出结果）
 RESULT_TEXT_SIGNALS = (
@@ -44,6 +54,57 @@ RESULT_TEXT_SIGNALS = (
     "价税合计",
     "查无此票",
 )
+
+# 结果弹窗硬性特征（至少命中其一，或命中 >=2 个 RESULT_TEXT_SIGNALS，才视为有效查验结果）
+RESULT_STRONG_SIGNALS = (
+    "当日查验次数",
+    "查验时间",
+    "发票查验明细",
+    "查无此票",
+)
+
+# 明确属于非查验结果弹窗的干扰关键词（如「导入查验」上传弹窗）
+NON_RESULT_DIALOG_KEYWORDS = (
+    "导入查验",
+    "点击或拖拽文件到此区域上传",
+    "文件大小不超过",
+    "拖拽文件",
+    "上传发票文件",
+)
+
+
+def _is_valid_result_text(text: str, expected_invoice_number: str = "") -> Tuple[bool, str]:
+    """
+    校验文本是否属于真正的「发票查验结果详情」而非「导入查验」或录入表单：
+    1. 排除「导入查验」等非结果弹窗；
+    2. 必须命中查验结果强特征关键词（当日查验次数/查验时间/发票查验明细/查无此票）或 >=2 个结果关键词；
+    3. 若已知当前发票号码且非「查无此票/不一致」，强制校对结果中必须包含当前发票号码（至少后 8 位），防止串票或误判。
+    """
+    cleaned = (text or "").strip()
+    if len(cleaned) < 20:
+        return False, "结果文本过短"
+
+    is_negative_result = any(k in cleaned for k in ("查无此票", "不一致", "未查到"))
+    if (
+        any(k in cleaned for k in NON_RESULT_DIALOG_KEYWORDS)
+        and "当日查验次数" not in cleaned
+        and not is_negative_result
+    ):
+        return False, "命中导入查验等非结果弹窗"
+
+    has_strong = any(k in cleaned for k in RESULT_STRONG_SIGNALS)
+    hit_count = sum(1 for sig in RESULT_TEXT_SIGNALS if sig in cleaned)
+    if not (has_strong or hit_count >= 2):
+        return False, "缺少查验结果特征关键词"
+
+    exp_num = re.sub(r"\s+", "", expected_invoice_number or "")
+    if exp_num and not is_negative_result:
+        compact = re.sub(r"\s+", "", cleaned)
+        tail = exp_num[-8:] if len(exp_num) >= 8 else exp_num
+        if exp_num not in compact and tail not in compact:
+            return False, f"结果文本未包含当前发票号码({exp_num})"
+
+    return True, "ok"
 
 # 网页繁忙 / 限流 / 网关异常关键词
 WEB_BUSY_TEXT_KEYWORDS = (
@@ -259,36 +320,165 @@ def _wait_element_animation_settled(page, loc, max_wait_sec: float = 2.5) -> Non
         pass
 
 
+def _find_result_card_locator(page, fallback_loc=None):
+    """
+    精准定位中间白色「发票详情」查验结果卡片（排除「导入查验」等其他弹窗与外部灰色遮罩）。
+    """
+    card_selectors = [
+        ".t-dialog:has-text('当日查验次数')",
+        ".t-dialog:has-text('查验时间')",
+        ".t-dialog:has-text('发票详情')",
+        ".el-dialog:has-text('当日查验次数')",
+        ".el-dialog:has-text('发票详情')",
+        ".ant-modal-content:has-text('当日查验次数')",
+        ".ant-modal-content:has-text('发票详情')",
+        ".t-dialog__body:has-text('当日查验次数')",
+        ".t-dialog__body:has-text('查验时间')",
+    ]
+    for sel in card_selectors:
+        try:
+            locs = page.locator(sel)
+            cnt = min(locs.count(), 6)
+            for i in range(cnt):
+                cand = locs.nth(i)
+                if not cand.is_visible():
+                    continue
+                txt = (cand.inner_text() or "").strip()
+                if any(k in txt for k in NON_RESULT_DIALOG_KEYWORDS) and "当日查验次数" not in txt:
+                    continue
+                return cand
+        except Exception:
+            continue
+    return fallback_loc
+
+
 def _save_page_as_pdf(page, result_loc, pdf_path: Path) -> None:
     """
-    将查验结果保存为 PDF：
-    1. 先等待结果弹窗缩放/淡入动画彻底完成（opacity=1 且尺寸稳定）；
-    2. 优先高清截取完整的查验结果弹窗容器（animations="disabled"，不带背后查询表单）；
-    3. 否则尝试原生 page.pdf() 或整页截图封装为 PDF。
+    方案 A：仅保留中间白色「发票详情」查验卡片生成干净的 PDF（去除上下灰色半透明遮罩、网站顶栏及右下角提示框）：
+    1. 精准定位「发票详情」白色卡片并等待缩放/淡入动画彻底稳定；
+    2. 截图前临时展开卡片内部滚动区（防止长明细被截断），并临时隐藏「打印」「关闭」「×」按钮；
+    3. 仅对白色卡片元素高清截图，四边加 24px 纯白留白封装为 PDF；
+    4. finally 中立即恢复所有临时样式，保证后续点击关闭按钮不受影响。
     """
     pdf_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # 优先锁定最完整的弹窗外框（含查验时间/次数标题栏与明细主体）
-    capture_loc = result_loc
-    try:
-        dialog_loc = _find_visible_now(page, [".t-dialog", ".t-dialog__body", ".el-dialog", ".ant-modal-content"])
-        if dialog_loc is not None:
-            capture_loc = dialog_loc
-    except Exception:
-        pass
-
+    capture_loc = _find_result_card_locator(page, fallback_loc=result_loc)
     _wait_element_animation_settled(page, capture_loc, max_wait_sec=2.5)
 
-    # 1. 优先截取清晰的结果弹窗区域
+    # 1. 优先对纯白「发票详情」卡片做元素级高清截图（不带灰底遮罩、顶栏与提示框）
     if capture_loc is not None:
+        cleaned_dom = False
         try:
             if capture_loc.is_visible():
+                try:
+                    capture_loc.evaluate(
+                        """el => {
+                            const touched = [];
+                            const saveStyle = (node, prop, val) => {
+                                if (!node || !node.style) return;
+                                touched.push([node, prop, node.style.getPropertyValue(prop), node.style.getPropertyPriority(prop)]);
+                                node.style.setProperty(prop, val, 'important');
+                            };
+
+                            // 0) 临时隐藏所有位于详情卡片之外的悬浮层（如右下角「提示」浮窗、通知条、客服浮标与灰色半透明遮罩）
+                            const isUnrelated = (node) => node !== el && !node.contains(el) && !el.contains(node);
+                            document.querySelectorAll('*').forEach(node => {
+                                if (!isUnrelated(node)) return;
+                                const cs = window.getComputedStyle(node);
+                                const pos = cs.position;
+                                const cls = (typeof node.className === 'string' ? node.className : '');
+                                const isMaskOrNotice = /t-dialog__mask|el-overlay|ant-modal-mask|t-notification|t-message|el-notification|ant-notification/i.test(cls);
+                                if (pos === 'fixed' || pos === 'sticky' || isMaskOrNotice) {
+                                    saveStyle(node, 'display', 'none');
+                                    saveStyle(node, 'visibility', 'hidden');
+                                    return;
+                                }
+                                // 兜底：若右下角「提示」浮窗采用 absolute 定位，按强特征文本精准隐藏
+                                if (pos === 'absolute') {
+                                    const txt = (node.innerText || '').trim();
+                                    if (txt && txt.length < 400 && (txt.includes('首次使用本平台') || (txt.includes('提示') && txt.includes('12366')))) {
+                                        saveStyle(node, 'display', 'none');
+                                        saveStyle(node, 'visibility', 'hidden');
+                                    }
+                                }
+                            });
+
+                            // 将卡片的祖先容器背景临时设为纯白，消除边缘 1~15px 灰底渗色
+                            let anc = el.parentElement;
+                            while (anc && anc.nodeType === 1) {
+                                saveStyle(anc, 'background', '#ffffff');
+                                saveStyle(anc, 'background-color', '#ffffff');
+                                anc = anc.parentElement;
+                            }
+
+                            // 1) 卡片本体保证纯白背景、去圆角阴影，展开高度防裁切
+                            saveStyle(el, 'background', '#ffffff');
+                            saveStyle(el, 'background-color', '#ffffff');
+                            saveStyle(el, 'box-shadow', 'none');
+                            saveStyle(el, 'border', 'none');
+                            saveStyle(el, 'border-radius', '0px');
+                            saveStyle(el, 'max-height', 'none');
+                            saveStyle(el, 'height', 'auto');
+                            saveStyle(el, 'overflow', 'visible');
+
+                            // 2) 通过计算样式展开卡片内部所有可能截断内容的滚动/限高容器（包含备注底边）
+                            el.querySelectorAll('*').forEach(node => {
+                                const cs = window.getComputedStyle(node);
+                                const oy = cs.overflowY;
+                                const isBody = node.matches('.t-dialog__body, .el-dialog__body, .ant-modal-body');
+                                if (isBody || ((oy === 'auto' || oy === 'scroll' || oy === 'hidden') && node.scrollHeight > node.clientHeight + 2)) {
+                                    saveStyle(node, 'max-height', 'none');
+                                    saveStyle(node, 'height', 'auto');
+                                    saveStyle(node, 'overflow', 'visible');
+                                    saveStyle(node, 'overflow-y', 'visible');
+                                    if (isBody) {
+                                        saveStyle(node, 'padding-bottom', '20px');
+                                    }
+                                }
+                            });
+
+                            // 3) 临时隐藏「打印」「关闭」「×」按钮与底部操作栏
+                            const chromeNodes = el.querySelectorAll('.t-dialog__close, .el-dialog__headerbtn, .ant-modal-close, .t-dialog__footer, .el-dialog__footer, .ant-modal-footer');
+                            chromeNodes.forEach(node => saveStyle(node, 'display', 'none'));
+                            el.querySelectorAll('button, a.t-button').forEach(btn => {
+                                const t = (btn.innerText || btn.textContent || '').replace(/\s+/g, '');
+                                if (t === '打印' || t === '关闭' || t === '返回') {
+                                    saveStyle(btn, 'display', 'none');
+                                }
+                            });
+
+                            window.__ivCaptureRestore = () => {
+                                for (let i = touched.length - 1; i >= 0; i--) {
+                                    const [node, prop, oldVal, oldPri] = touched[i];
+                                    try {
+                                        if (oldVal) node.style.setProperty(prop, oldVal, oldPri);
+                                        else node.style.removeProperty(prop);
+                                    } catch (e) {}
+                                }
+                            };
+                        }"""
+                    )
+                    cleaned_dom = True
+                    page.wait_for_timeout(80)
+                except Exception:
+                    cleaned_dom = False
+
                 img_bytes = capture_loc.screenshot(type="png", animations="disabled")
-                image = Image.open(BytesIO(img_bytes)).convert("RGB")
-                image.save(str(pdf_path), "PDF", resolution=150.0)
+                card_img = Image.open(BytesIO(img_bytes)).convert("RGB")
+                # 四周增加 24px 纯白留白，导出为干净整洁的查验报告 PDF
+                pad = 24
+                canvas = Image.new("RGB", (card_img.width + pad * 2, card_img.height + pad * 2), (255, 255, 255))
+                canvas.paste(card_img, (pad, pad))
+                canvas.save(str(pdf_path), "PDF", resolution=150.0)
                 return
         except Exception:
             pass
+        finally:
+            if cleaned_dom:
+                try:
+                    page.evaluate("() => { if (window.__ivCaptureRestore) { window.__ivCaptureRestore(); delete window.__ivCaptureRestore; } }")
+                except Exception:
+                    pass
 
     # 2. 其次尝试浏览器原生打印 PDF（无头模式下生效）
     try:
@@ -327,6 +517,8 @@ class VerifyWorker(QThread):
         retry_failed_only: bool = False,
         source_root: str | Path | None = None,
         archive_enabled: bool = False,
+        history_store: Optional[HistoryStore] = None,
+        batch_id: str = "",
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -336,6 +528,8 @@ class VerifyWorker(QThread):
         self.retry_failed_only = retry_failed_only
         self.source_root = str(source_root) if source_root else ""
         self.archive_enabled = bool(archive_enabled)
+        self._history_store: Optional[HistoryStore] = history_store
+        self._batch_id: str = batch_id or datetime.now().strftime("%Y%m%d_%H%M%S")
 
         self._stop_event = threading.Event()
         self._manual_event = threading.Event()
@@ -376,6 +570,11 @@ class VerifyWorker(QThread):
         solver = create_captcha_solver(self.config)
         state_mgr = StateManager(self.output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
+        if self._history_store is None:
+            try:
+                self._history_store = HistoryStore()
+            except Exception:
+                self._history_store = None
 
         target_url = self.config.get(
             "target_url",
@@ -396,7 +595,7 @@ class VerifyWorker(QThread):
 
         queue_indices: List[int] = []
         for idx, rec in enumerate(self.records):
-            if rec.status in TERMINAL_SUCCESS_STATUSES:
+            if rec.status in TERMINAL_SUCCESS_STATUSES or rec.status in NON_INVOICE_STATUSES:
                 continue
             suffix = Path(rec.file_path).suffix.lower()
             can_try_import = prefer_platform_import and suffix in (".pdf", ".ofd", ".xml")
@@ -539,6 +738,11 @@ class VerifyWorker(QThread):
                                 )
                             except Exception:
                                 pass
+                        except NonInvoiceError as exc:
+                            rec.status = VerifyStatus.NON_INVOICE
+                            rec.message = str(exc)
+                            self.log_message.emit(f"  -> 跳过（非发票/未解析）: {rec.message}")
+                            break
                         except Exception as exc:
                             rec.status = VerifyStatus.FAILED_VERIFY
                             rec.message = f"查验过程异常: {exc}"
@@ -552,6 +756,18 @@ class VerifyWorker(QThread):
                         rec.elapsed_sec = round(max(0.0, time.perf_counter() - file_start_ts), 1)
                     rec.verify_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                     state_mgr.update_record(rec)
+                    # 写入全局跨批次历史库（异常绝对不影响主查验流程）
+                    try:
+                        if self._history_store is not None and not stopped_while_waiting:
+                            row_id = self._history_store.record_verify_event(
+                                rec,
+                                batch_id=self._batch_id,
+                                output_dir=self.output_dir,
+                            )
+                            if row_id:
+                                rec.extra["_history_row_id"] = row_id
+                    except Exception:
+                        pass
                     self.record_updated.emit(idx, rec)
 
                     if stopped_while_waiting:
@@ -609,6 +825,25 @@ class VerifyWorker(QThread):
                 )
             except Exception as exc:
                 self.log_message.emit(f"[归档] 一键改名归档失败: {exc}")
+            # 归档改名后同步回写历史库 result_pdf_path，避免原暂存路径被删导致历史页打不开 PDF
+            try:
+                if self._history_store is not None:
+                    for rec in self.records:
+                        row_id = rec.extra.get("_history_row_id")
+                        if row_id and rec.extra.get("archived") and rec.extra.get("archive_result_name"):
+                            rel_folder = str(
+                                rec.extra.get("archive_rel_folder", "") or rec.source_folder or ""
+                            ).strip().strip("/\\")
+                            arch_dir = self.output_dir / ARCHIVE_ROOT_NAME
+                            final_pdf = (
+                                arch_dir / rel_folder / rec.extra["archive_result_name"]
+                                if rel_folder
+                                else arch_dir / rec.extra["archive_result_name"]
+                            )
+                            if final_pdf.is_file():
+                                self._history_store.update_result_pdf_path(int(row_id), final_pdf)
+            except Exception:
+                pass
             # 归档完成后不再保留任何暂存的原始查验结果 PDF
             try:
                 shutil.rmtree(self.output_dir / STAGING_RESULTS_DIR_NAME, ignore_errors=True)
@@ -788,6 +1023,20 @@ class VerifyWorker(QThread):
                 page.wait_for_timeout(450)
             except Exception:
                 pass
+
+        # 确认结果弹窗已真正消失，避免慢速关闭动画残留到下一张发票触发误判
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            rem = _find_result_card_locator(page, fallback_loc=None)
+            if rem is None:
+                return
+            try:
+                if not rem.is_visible():
+                    return
+                page.keyboard.press("Escape")
+            except Exception:
+                return
+            time.sleep(0.25)
 
     def _close_import_dialog(self, page) -> None:
         """确保关闭「导入查验」弹窗，避免遮挡后续本地填表或验证码识别。"""
@@ -1129,9 +1378,9 @@ class VerifyWorker(QThread):
         rec.message = "平台导入未就绪，正在表单输入..."
         self.record_updated.emit(idx, rec)
 
-        # 导入失败时回退本地字段填写；若本地也没有完整字段则给出明确提示
+        # 导入失败时回退本地字段填写；若本地也没有任何完整发票要素，归类为非发票/未解析而非查验失败
         if not rec.is_verify_ready():
-            raise RuntimeError(f"平台导入未成功且本地解析字段不完整（{rec.message or '请检查文件格式'}）")
+            raise NonInvoiceError("非发票文件或未识别到发票要素，未提交查验")
 
         # 回退前再点一次重置，避免残留半截导入数据
         reset_btn = _find_visible_now(page, selectors.get("reset_button", []))
@@ -1271,9 +1520,11 @@ class VerifyWorker(QThread):
         page,
         selectors: Dict[str, Any],
         before_body_len: int = 0,
+        expected_invoice_number: str = "",
     ) -> Optional[Tuple[Any, Any, str]]:
         """
-        立即检查查验结果页/弹窗是否已经出现。
+        立即检查查验结果页/弹窗是否已经出现，并严格校验内容与当前发票号码绑定，
+        防止将「导入查验」弹窗、旧发票残留弹窗或录入表单误判为查验成功。
         若已出现，返回 (target_page, target_loc, text)；否则返回 None。
         """
         # 1. 新标签页（部分新版页面在新窗口展示查验明细）
@@ -1282,30 +1533,39 @@ class VerifyWorker(QThread):
             try:
                 new_page.wait_for_load_state("domcontentloaded", timeout=2000)
                 txt = (new_page.locator("body").inner_text() or "").strip()
-                if len(txt) > 30:
+                ok, _ = _is_valid_result_text(txt, expected_invoice_number=expected_invoice_number)
+                if ok:
                     return new_page, None, txt
             except Exception:
                 pass
 
-        # 2. 配置的 result_container（弹窗/明细表格）
-        result_selectors = selectors.get("result_container", [])
-        res_loc = _find_visible_now(page, result_selectors)
-        if res_loc is not None:
+        # 2. 配置的 result_container（遍历所有可见候选，避免被同页其他弹窗遮蔽）
+        for sel in _normalize_selectors(selectors.get("result_container", [])):
             try:
-                res_text = (res_loc.inner_text() or "").strip()
-                if any(sig in res_text for sig in RESULT_TEXT_SIGNALS) or len(res_text) > 80:
-                    return page, res_loc, res_text
+                locs = page.locator(sel)
+                cnt = min(locs.count(), 6)
+                for i in range(cnt):
+                    cand = locs.nth(i)
+                    if not cand.is_visible():
+                        continue
+                    res_text = (cand.inner_text() or "").strip()
+                    ok, _ = _is_valid_result_text(res_text, expected_invoice_number=expected_invoice_number)
+                    if ok:
+                        card_loc = _find_result_card_locator(page, fallback_loc=cand)
+                        return page, card_loc, res_text
             except Exception:
-                pass
+                continue
 
         # 3. 页面主体或 TDesign/Element/Ant 弹窗是否已经直接渲染出查验明细
         try:
             body_text = (page.locator("body").inner_text() or "").strip()
-            hit_count = sum(1 for sig in RESULT_TEXT_SIGNALS if sig in body_text)
-            has_strong_header = ("当日查验次数" in body_text) or ("查验时间" in body_text and "查验次数" in body_text)
-            if has_strong_header or hit_count >= 2 or (before_body_len > 0 and len(body_text) > before_body_len + 120 and hit_count >= 1):
-                dlg_loc = _find_visible_now(page, [".t-dialog__body", ".t-dialog", ".t-drawer__body"])
-                return page, dlg_loc, body_text
+            ok, _ = _is_valid_result_text(body_text, expected_invoice_number=expected_invoice_number)
+            if ok:
+                has_strong_header = ("当日查验次数" in body_text) or ("查验时间" in body_text and "查验次数" in body_text)
+                hit_count = sum(1 for sig in RESULT_TEXT_SIGNALS if sig in body_text)
+                if has_strong_header or hit_count >= 2 or (before_body_len > 0 and len(body_text) > before_body_len + 120 and hit_count >= 1):
+                    dlg_loc = _find_result_card_locator(page, fallback_loc=None)
+                    return page, dlg_loc, body_text
         except Exception:
             pass
 
@@ -1319,10 +1579,11 @@ class VerifyWorker(QThread):
         before_body_len: int,
         stale_toast: str = "",
         wait_sec: float = 12.0,
+        expected_invoice_number: str = "",
     ) -> Tuple[str, Any, Any, str]:
         """
         提交后轮询等待查验结果或错误提示，返回 (outcome_type, target_page, target_loc, text)：
-        outcome_type: "result" | "captcha_error" | "rate_limit" | "mismatch" | "timeout"
+        outcome_type: "result" | "busy" | "captcha_error" | "rate_limit" | "mismatch" | "timeout"
         重要：优先检测查验结果页，避免已跳转结果页却被残留 Toast 误判为验证码错误。
         """
         start_ts = time.monotonic()
@@ -1330,8 +1591,14 @@ class VerifyWorker(QThread):
         toast_selectors = selectors.get("error_toast", [])
 
         while time.monotonic() < deadline and not self._stop_event.is_set():
-            # 1. 始终优先检查查验结果是否已经出现
-            res = self._check_result_present(context, page, selectors, before_body_len=before_body_len)
+            # 1. 始终优先检查查验结果是否已经出现（严格校验当前发票号码）
+            res = self._check_result_present(
+                context,
+                page,
+                selectors,
+                before_body_len=before_body_len,
+                expected_invoice_number=expected_invoice_number,
+            )
             if res is not None:
                 target_page, target_loc, res_text = res
                 return "result", target_page, target_loc, res_text
@@ -1356,7 +1623,13 @@ class VerifyWorker(QThread):
             time.sleep(0.35)
 
         # 退出前再做最后一次结果页兜底检查
-        res = self._check_result_present(context, page, selectors, before_body_len=before_body_len)
+        res = self._check_result_present(
+            context,
+            page,
+            selectors,
+            before_body_len=before_body_len,
+            expected_invoice_number=expected_invoice_number,
+        )
         if res is not None:
             target_page, target_loc, res_text = res
             return "result", target_page, target_loc, res_text
@@ -1396,16 +1669,11 @@ class VerifyWorker(QThread):
         last_submitted_hash = ""
         last_submitted_src = ""
 
+        # 进入验证码循环前确保没有残留弹窗，禁止在未提交当前发票前把旧弹窗/导入弹窗误判为已出结果
+        self._close_any_result_popup(context, page, selectors)
+
         while not self._stop_event.is_set():
             self._raise_if_web_busy(page, selectors)
-            # 关键兜底：每轮开始前先确认是否已经跳转/弹出了查验结果页，防止已出结果仍在死循环判验证码
-            already_res = self._check_result_present(context, page, selectors)
-            if already_res is not None:
-                target_page, target_loc, res_text = already_res
-                self.log_message.emit("  -> 检测到页面已展示查验结果，直接保存结果。")
-                self._parse_result_and_save_pdf(target_page, target_loc, rec, res_text, result_root)
-                self._close_any_result_popup(context, page, selectors)
-                return
 
             img_bytes, prompt_text, img_hash, img_src = self._capture_captcha(page, selectors)
 
@@ -1457,15 +1725,6 @@ class VerifyWorker(QThread):
                     continue
                 captcha_code = manual_code
 
-            # 提交前再次确认页面未意外跳转到结果页
-            already_res = self._check_result_present(context, page, selectors)
-            if already_res is not None:
-                target_page, target_loc, res_text = already_res
-                self.log_message.emit("  -> 检测到页面已展示查验结果，跳过提交并直接保存。")
-                self._parse_result_and_save_pdf(target_page, target_loc, rec, res_text, result_root)
-                self._close_any_result_popup(context, page, selectors)
-                return
-
             self._raise_if_web_busy(page, selectors)
             cap_input = _wait_first_visible(page, selectors.get("captcha_input", []), timeout_ms=5000)
             if cap_input is None:
@@ -1495,6 +1754,7 @@ class VerifyWorker(QThread):
                 before_body_len=before_body_len,
                 stale_toast=stale_toast,
                 wait_sec=12.0,
+                expected_invoice_number=rec.invoice_number,
             )
 
             if outcome == "result":
@@ -1559,13 +1819,28 @@ class VerifyWorker(QThread):
             rec.status = VerifyStatus.SUCCESS_MISMATCH
             rec.message = "查验完成：查无此票或信息不一致"
         else:
+            valid_ok, valid_reason = _is_valid_result_text(result_text, expected_invoice_number=rec.invoice_number)
+            if not valid_ok:
+                rec.status = VerifyStatus.FAILED_VERIFY
+                rec.message = f"未检测到有效查验结果详情，已拦截误判（{valid_reason}）"
+                self.log_message.emit(f"  -> {rec.message}")
+                return
             rec.status = VerifyStatus.SUCCESS_MATCH
             rec.message = "查验一致"
 
-        if not rec.seller_name:
-            m_seller = re.search(r"销\s*售\s*方[^\n]*?名\s*称\s*[:：]\s*([^\s\n]{2,50})", result_text)
-            if m_seller:
-                rec.seller_name = m_seller.group(1).strip()
+        # 查验成功后精准提取销售方名称（非空有效则强制覆盖本地可能串栏的脏值）并补齐缺失的核心字段
+        extracted_seller = extract_seller_from_result_text(result_text)
+        if extracted_seller:
+            rec.seller_name = extracted_seller
+        missing_fields = extract_missing_fields_from_result_text(result_text)
+        if not rec.invoice_number and missing_fields.get("invoice_number"):
+            rec.invoice_number = missing_fields["invoice_number"]
+        if not rec.invoice_code and missing_fields.get("invoice_code"):
+            rec.invoice_code = missing_fields["invoice_code"]
+        if not rec.issue_date and missing_fields.get("issue_date"):
+            rec.issue_date = missing_fields["issue_date"]
+        if not rec.total_amount and missing_fields.get("total_amount"):
+            rec.total_amount = missing_fields["total_amount"]
 
         stem = _safe_filename(Path(rec.file_name).stem, max_len=60)
         suffix = f"_{rec.invoice_number[-6:]}" if rec.invoice_number else ""

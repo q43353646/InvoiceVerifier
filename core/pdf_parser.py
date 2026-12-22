@@ -10,6 +10,10 @@ from typing import Any, Dict, List, Optional, Tuple
 from core.config_manager import resolve_vision_api_credentials
 from core.captcha_solver import post_json
 from core.models import InvoiceRecord, InvoiceType, VerifyStatus
+from core.seller_extractor import (
+    extract_seller_from_result_text,
+    is_non_invoice_attachment,
+)
 
 # 尝试加载 PyMuPDF（首选，速度最快）；若缺失则回退 pdfplumber / pypdf
 try:
@@ -559,7 +563,14 @@ def parse_invoice_pdf(pdf_path: str | Path, config: Optional[Dict[str, Any]] = N
             record.extra["scanned_source"] = "vision_api"
             return record
 
-        # 1C. 仍无法提取时标记为扫描件跳过，并给出可操作引导
+        # 1C. 若明显为非发票报销附件（如打车行程单/行程报销单/消费明细/电子回单），直接归类为非发票/未解析
+        if is_non_invoice_attachment(record.file_name, compact_text, has_invoice_number=False, has_qr=bool(qr_data)):
+            record.invoice_type = InvoiceType.UNKNOWN
+            record.status = VerifyStatus.NON_INVOICE
+            record.message = "非发票文件或未识别到发票要素，未提交查验"
+            return record
+
+        # 1D. 仍无法提取时标记为扫描件跳过，并给出可操作引导
         record.invoice_type = InvoiceType.SCANNED
         record.status = VerifyStatus.SKIPPED_SCANNED
         has_api_key = bool(config and resolve_vision_api_credentials(config)[2])
@@ -665,16 +676,8 @@ def parse_invoice_pdf(pdf_path: str | Path, config: Optional[Dict[str, Any]] = N
     if not amount_without_tax and qr_data.get("amount"):
         amount_without_tax = qr_data["amount"]
 
-    # 6. 提取销售方名称（兼容航空行程单的“填开单位”）
-    seller_name = ""
-    m_issuer = re.search(r"填开单位\s*[:：]\s*([^\s\n]{2,50})", compact_text)
-    if m_issuer:
-        seller_name = m_issuer.group(1).strip()
-    seller_matches = [] if seller_name else re.findall(r"名\s*称\s*[:：]\s*([^\s\n（）()]{2,50}(?:公司|店|厂|中心|所|部|行|院|社|局|大学|医院|餐厅|酒店))", compact_text)
-    if len(seller_matches) >= 2:
-        seller_name = seller_matches[-1].strip()
-    elif len(seller_matches) == 1:
-        seller_name = seller_matches[0].strip()
+    # 6. 提取销售方名称（统一复用头部截断 + 黑名单校验 + 航空/铁路规则，防串栏脏值）
+    seller_name = extract_seller_from_result_text(compact_text)
 
     # 7. 判定票种并填充字段
     invoice_code = m_code.group(1) if m_code else qr_data.get("invoice_code", "")
@@ -708,6 +711,14 @@ def parse_invoice_pdf(pdf_path: str | Path, config: Optional[Dict[str, Any]] = N
     if record.is_verify_ready():
         record.status = VerifyStatus.PENDING
         record.message = "解析成功"
+    elif is_non_invoice_attachment(
+        record.file_name,
+        compact_text,
+        has_invoice_number=bool(record.invoice_number),
+        has_qr=bool(qr_data),
+    ):
+        record.status = VerifyStatus.NON_INVOICE
+        record.message = "非发票文件或未识别到发票要素，未提交查验"
     else:
         record.status = VerifyStatus.FAILED_PARSE
         missing = []

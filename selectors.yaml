@@ -71,16 +71,22 @@ reset_button:
   - "button:has-text('重 置')"
 
 result_container:
-  - ".t-dialog__body:has-text('查验')"
-  - ".t-dialog__body:has-text('发票')"
-  - ".t-dialog__body"
-  - ".t-drawer__body"
+  - ".t-dialog:has-text('当日查验次数')"
+  - ".t-dialog:has-text('查验时间')"
+  - ".t-dialog:has-text('发票详情')"
+  - ".t-dialog__body:has-text('当日查验次数')"
+  - ".t-dialog__body:has-text('查验时间')"
+  - ".t-drawer__body:has-text('当日查验次数')"
   - "#result_dialog"
   - ".invoice-result"
   - "table:has-text('发票查验明细')"
 
 result_close_button:
-  - ".t-dialog__wrap .t-dialog__footer button"
+  - ".t-dialog:has-text('当日查验次数') .t-dialog__footer button:has-text('关闭')"
+  - ".t-dialog:has-text('当日查验次数') .t-dialog__close"
+  - ".t-dialog:has-text('发票详情') button:has-text('关闭')"
+  - ".t-dialog:has-text('发票详情') .t-dialog__close"
+  - ".t-dialog__wrap .t-dialog__footer button:has-text('关闭')"
   - ".t-dialog__close"
   - "button:has-text('关闭')"
 
