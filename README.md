@@ -4,7 +4,7 @@
 
 # 国家税务局发票自动查验工具
 
-**Invoice Verifier Desktop · v1.4.0**
+**Invoice Verifier Desktop · v1.4.1**
 
 <br>
 
