@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import random
 import re
@@ -594,6 +595,86 @@ def _save_page_as_pdf(page, result_loc, pdf_path: Path) -> None:
                 except Exception:
                     clip_rect = None
 
+                # 1A. 优先使用 Chromium CDP Page.printToPDF 导出真正的原生矢量 PDF
+                # （同时支持前台窗口/最小化/无头模式，文字可选中复制、表格与二维码矢量无损、体积更小）
+                if cleaned_dom and clip_rect and clip_rect.get("width", 0) >= 200 and clip_rect.get("height", 0) >= 150:
+                    margin_in = 0.25  # 四周 24px (0.25 英寸) 纯白留白
+                    paper_w_in = max(6.0, round(float(clip_rect["width"]) / 96.0 + margin_in * 2, 3))
+                    paper_h_in = max(4.0, round(float(clip_rect["height"]) / 96.0 + margin_in * 2 + 0.08, 3))
+                    media_emulated = False
+                    cdp = None
+                    try:
+                        try:
+                            page.emulate_media(media="screen")
+                            media_emulated = True
+                        except Exception:
+                            media_emulated = False
+
+                        cdp = page.context.new_cdp_session(page)
+                        pdf_res = cdp.send(
+                            "Page.printToPDF",
+                            {
+                                "landscape": False,
+                                "displayHeaderFooter": False,
+                                "printBackground": True,
+                                "scale": 1.0,
+                                "paperWidth": paper_w_in,
+                                "paperHeight": paper_h_in,
+                                "marginTop": margin_in,
+                                "marginBottom": margin_in,
+                                "marginLeft": margin_in,
+                                "marginRight": margin_in,
+                                "pageRanges": "1",
+                                "preferCSSPageSize": False,
+                            },
+                        )
+                        raw_b64 = (pdf_res or {}).get("data", "")
+                        if raw_b64:
+                            pdf_bytes = base64.b64decode(raw_b64)
+                            if pdf_bytes.startswith(b"%PDF") and len(pdf_bytes) > 1000:
+                                pdf_path.write_bytes(pdf_bytes)
+                                return
+                    except Exception:
+                        pass
+                    finally:
+                        if cdp is not None:
+                            try:
+                                cdp.detach()
+                            except Exception:
+                                pass
+                        if media_emulated:
+                            try:
+                                page.emulate_media(media=None)
+                            except Exception:
+                                pass
+
+                    # 1B. 次级原生矢量 PDF 兜底：Playwright page.pdf（无头模式下生效）
+                    try:
+                        page.emulate_media(media="screen")
+                        page.pdf(
+                            path=str(pdf_path),
+                            width=f"{paper_w_in}in",
+                            height=f"{paper_h_in}in",
+                            print_background=True,
+                            page_ranges="1",
+                            margin={
+                                "top": f"{margin_in}in",
+                                "bottom": f"{margin_in}in",
+                                "left": f"{margin_in}in",
+                                "right": f"{margin_in}in",
+                            },
+                        )
+                        if pdf_path.is_file() and pdf_path.stat().st_size > 1000:
+                            return
+                    except Exception:
+                        pass
+                    finally:
+                        try:
+                            page.emulate_media(media=None)
+                        except Exception:
+                            pass
+
+                # 1C. 图片型截图封装兜底（仅当原生矢量 PDF 不可用时启用）
                 img_bytes = None
                 if clip_rect and clip_rect.get("width", 0) >= 200 and clip_rect.get("height", 0) >= 150:
                     try:
